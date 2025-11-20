@@ -1,0 +1,5 @@
+{
+    "idf.pythonInstallPath": "/usr/local/bin/python3",
+    "idf.espIdfPath": "/Users/zmx/esp/v5.4.2/esp-idf",
+    "idf.toolsPath": "/Users/zmx/.espressif"
+}

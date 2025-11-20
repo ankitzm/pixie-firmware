@@ -4,6 +4,7 @@
 #include "firefly-scene.h"
 
 #include "./panel-connect.h"
+#include "./panel-gallery.h"
 #include "./panel-gifs.h"
 #include "./panel-menu.h"
 #include "./panel-space.h"
@@ -30,10 +31,10 @@ static void onKeys(FfxEvent event, FfxEventProps props, void *_app) {
                     result = pushPanelConnect();
                     break;
                 case 1:
-//                    result = pushPanelGifs(NULL);
+                    result = pushPanelGallery();
                     break;
                 case 2:
-                    result = pushPanelSpace(NULL);
+                    result = pushPanelSpace();
                     break;
             }
             printf("RESULT-men: %ld\n", result);

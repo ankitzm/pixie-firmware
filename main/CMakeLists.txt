@@ -5,6 +5,7 @@ idf_component_register(
     "panel-gifs.c"
     "panel-info.c"
     "panel-menu.c"
+    "panel-gallery.c"
     "panel-space.c"
     "panel-tx.c"
     "utils.c"
