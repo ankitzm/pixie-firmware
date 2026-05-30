@@ -97,11 +97,47 @@ $('connect').onclick = async () => {
     setStatus('connecting…');
     const name = await conn.connect();
     setStatus('connected: ' + name, 'ok');
+    log('Connected to ' + name + '. Make sure the Pixie is on the Stream screen.');
     streamer = new Streamer(conn);
-    const caps = await streamer.queryCaps();
+
+    // Let Android finish service discovery + MTU exchange before the first
+    // GATT write; an immediate write-with-response can make the phone drop.
+    await new Promise((r) => setTimeout(r, 600));
+
+    // Poll strmCaps until the device is on the Stream panel. The device
+    // replies "NOT READY" (code 2) from any other panel, so this lets you
+    // connect first and then navigate to Stream on the device.
+    let caps = null;
+    for (let attempt = 0; attempt < 30 && conn.connected; attempt++) {
+      try {
+        caps = await streamer.queryCaps();
+        break;
+      } catch (err) {
+        if (err.code === 2 /* NOT READY */) {
+          if (attempt === 0) {
+            log('Waiting… open the Stream panel on the Pixie (DOWN, then OK).');
+          }
+          setStatus('waiting for Stream panel…');
+          await new Promise((r) => setTimeout(r, 700));
+          continue;
+        }
+        throw err;
+      }
+    }
+
+    if (!caps) {
+      log(conn.connected ? 'Gave up waiting for the Stream panel.'
+                         : 'Disconnected before Stream panel was ready.');
+      setStatus(conn.connected ? 'not on Stream panel' : 'disconnected', 'bad');
+      return;
+    }
+
     $('caps').textContent =
       `${caps.w}×${caps.h} fmt=0x${(caps.fmt||0).toString(16)} ready=${caps.ready}`;
-    if (!caps.ready) {
+    if (caps.ready) {
+      setStatus('ready to stream', 'ok');
+      log('Device ready: ' + JSON.stringify(caps));
+    } else {
       log('Device reports low memory (no frame buffers). Cannot stream.');
       setStatus('device low memory', 'bad');
     }

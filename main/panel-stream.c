@@ -107,12 +107,18 @@ static void initBlobHeader(uint8_t *buf) {
 //////////////////////////
 // Reply helpers
 
+// NOTE: replies use numbers (1/0) for booleans, not ffx_cbor_appendBoolean.
+// The firmware's CBOR reader asserts on boolean values: getInfo() leaves
+// info.data == NULL for FfxCborTypeBoolean, and ffx_cbor_getValue() (called
+// by ffx_cbor_dump on every outgoing reply in sendMessage) then trips
+// `assert(info.data != NULL)` and panics. Numbers walk fine. The webapp
+// treats the field as truthy, so 1/0 is equivalent on the wire.
 static void replyOk1(uint32_t id, const char *k, uint32_t v) {
     uint8_t buf[64];
     FfxCborBuilder reply = ffx_cbor_build(buf, sizeof(buf));
     ffx_cbor_appendMap(&reply, 2);
     ffx_cbor_appendString(&reply, "ok");
-    ffx_cbor_appendBoolean(&reply, true);
+    ffx_cbor_appendNumber(&reply, 1);
     ffx_cbor_appendString(&reply, k);
     ffx_cbor_appendNumber(&reply, v);
     ffx_sendReply(id, &reply);
@@ -123,7 +129,7 @@ static void replyCaps(State *state, uint32_t id) {
     FfxCborBuilder reply = ffx_cbor_build(buf, sizeof(buf));
     ffx_cbor_appendMap(&reply, 6);
     ffx_cbor_appendString(&reply, "ok");
-    ffx_cbor_appendBoolean(&reply, true);
+    ffx_cbor_appendNumber(&reply, 1);
     ffx_cbor_appendString(&reply, "w");
     ffx_cbor_appendNumber(&reply, FRAME_W);
     ffx_cbor_appendString(&reply, "h");
@@ -133,7 +139,7 @@ static void replyCaps(State *state, uint32_t id) {
     ffx_cbor_appendString(&reply, "maxRows");
     ffx_cbor_appendNumber(&reply, MAX_STRIP_ROWS);
     ffx_cbor_appendString(&reply, "ready");
-    ffx_cbor_appendBoolean(&reply, state->ready);
+    ffx_cbor_appendNumber(&reply, state->ready ? 1 : 0);
     ffx_sendReply(id, &reply);
 }
 
