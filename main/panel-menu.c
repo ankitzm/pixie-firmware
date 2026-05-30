@@ -8,6 +8,7 @@
 #include "./panel-gifs.h"
 #include "./panel-menu.h"
 #include "./panel-space.h"
+#include "./panel-stream.h"
 
 #include "images/image-arrow.h"
 
@@ -28,13 +29,10 @@ static void onKeys(FfxEvent event, FfxEventProps props, void *_app) {
             uint32_t result = 0;
             switch(app->cursor) {
                 case 0:
-                    result = pushPanelConnect();
-                    break;
-                case 1:
                     result = pushPanelGallery();
                     break;
-                case 2:
-                    result = pushPanelSpace();
+                case 1:
+                    result = pushPanelStream();
                     break;
             }
             printf("RESULT-men: %ld\n", result);
@@ -45,7 +43,7 @@ static void onKeys(FfxEvent event, FfxEventProps props, void *_app) {
             app->cursor--;
             break;
         case FfxKeySouth:
-            if (app->cursor == 2) { return; }
+            if (app->cursor == 1) { return; }
             app->cursor++;
             break;
         default:
@@ -63,24 +61,20 @@ static int initFunc(FfxScene scene, FfxNode node, void *_app, void *arg) {
     State *app = _app;
     app->scene = scene;
 
-    FfxNode box = ffx_scene_createBox(scene, ffx_size(200, 180));
+    FfxNode box = ffx_scene_createBox(scene, ffx_size(200, 120));
     ffx_sceneBox_setColor(box, RGBA_DARKER75);
     ffx_sceneGroup_appendChild(node, box);
     ffx_sceneNode_setPosition(box, (FfxPoint){ .x = 20, .y = 30 });
 
     FfxNode text;
 
-    text = ffx_scene_createLabel(scene, FfxFontLarge, "Wallet");
+    text = ffx_scene_createLabel(scene, FfxFontLarge, "GIFs");
     ffx_sceneGroup_appendChild(node, text);
     ffx_sceneNode_setPosition(text, (FfxPoint){ .x = 70, .y = 63 });
 
-    text = ffx_scene_createLabel(scene, FfxFontLarge, "GIFs");
+    text = ffx_scene_createLabel(scene, FfxFontLarge, "Stream");
     ffx_sceneGroup_appendChild(node, text);
     ffx_sceneNode_setPosition(text, (FfxPoint){ .x = 70, .y = 103 });
-
-    text = ffx_scene_createLabel(scene, FfxFontLarge, "Le Space");
-    ffx_sceneGroup_appendChild(node, text);
-    ffx_sceneNode_setPosition(text, (FfxPoint){ .x = 70, .y = 143 });
 
     FfxNode cursor = ffx_scene_createImage(scene, image_arrow,
       sizeof(image_arrow));

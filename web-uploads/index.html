@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Firefly Pixie — Push GIF / Video</title>
+<style>
+  :root { color-scheme: dark; }
+  body {
+    font-family: system-ui, sans-serif; margin: 0; padding: 24px;
+    background: #14101c; color: #e8e4f0; line-height: 1.5;
+  }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  .sub { color: #9a90b8; font-size: 13px; margin-bottom: 20px; }
+  button {
+    background: #6b46c1; color: #fff; border: 0; border-radius: 8px;
+    padding: 10px 16px; font-size: 14px; cursor: pointer;
+  }
+  button:disabled { background: #3a3450; color: #777; cursor: default; }
+  button.secondary { background: #2a2440; }
+  .row { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; margin: 12px 0; }
+  #drop {
+    border: 2px dashed #4a3f6b; border-radius: 12px; padding: 28px;
+    text-align: center; color: #9a90b8; margin: 16px 0; transition: .15s;
+  }
+  #drop.over { border-color: #8b5cf6; color: #cbb8ff; background: #1c1630; }
+  canvas { border-radius: 8px; background: #000; image-rendering: pixelated; }
+  .stat { font-variant-numeric: tabular-nums; color: #9a90b8; font-size: 13px; }
+  #log {
+    margin-top: 16px; padding: 10px; background: #0d0a16; border-radius: 8px;
+    font-family: ui-monospace, monospace; font-size: 12px; color: #7a708f;
+    height: 120px; overflow: auto; white-space: pre-wrap;
+  }
+  .pill { padding: 2px 8px; border-radius: 999px; font-size: 12px; background: #2a2440; }
+  .pill.ok { background: #1f4d2e; color: #8ef0a8; }
+  .pill.bad { background: #4d1f25; color: #f08e9a; }
+</style>
+</head>
+<body>
+  <h1>Firefly Pixie — Push GIF / Video over BLE</h1>
+  <div class="sub">Chrome / Edge only (Web Bluetooth). On pairing, enter passkey <b>123456</b>.</div>
+
+  <div class="row">
+    <button id="connect">Connect to Pixie</button>
+    <span id="status" class="pill">disconnected</span>
+    <span id="caps" class="stat"></span>
+  </div>
+
+  <div id="drop">Drop a <b>GIF</b> or <b>video</b> here, or click to choose
+    <input id="file" type="file" accept="image/gif,video/*" hidden>
+  </div>
+
+  <div class="row">
+    <canvas id="preview" width="240" height="240"></canvas>
+    <div>
+      <div class="row">
+        <button id="play" disabled>Stream &amp; loop</button>
+        <button id="stop" class="secondary" disabled>Stop</button>
+      </div>
+      <div class="stat" id="meta">No media loaded.</div>
+      <div class="stat" id="fps"></div>
+    </div>
+  </div>
+
+  <div id="log"></div>
+
+<script type="module">
+import { FspConnection } from './ble.js';
+import { Streamer } from './stream.js';
+import { encodeFrame, drawToFrame, FRAME_W, FRAME_H } from './encode.js';
+
+const $ = (id) => document.getElementById(id);
+const logEl = $('log');
+function log(msg) {
+  logEl.textContent += msg + '\n';
+  logEl.scrollTop = logEl.scrollHeight;
+}
+
+const conn = new FspConnection();
+conn.onLog = (t) => log('[dev] ' + t.trim());
+let streamer = null;
+
+const canvas = $('preview');
+const ctx = canvas.getContext('2d', { willReadFrequently: true });
+
+let frames = [];   // encoded { palette, indices }
+let isVideo = false;
+let videoEl = null;
+
+function setStatus(text, cls) {
+  const s = $('status'); s.textContent = text;
+  s.className = 'pill' + (cls ? ' ' + cls : '');
+}
+
+$('connect').onclick = async () => {
+  try {
+    setStatus('connecting…');
+    const name = await conn.connect();
+    setStatus('connected: ' + name, 'ok');
+    streamer = new Streamer(conn);
+    const caps = await streamer.queryCaps();
+    $('caps').textContent =
+      `${caps.w}×${caps.h} fmt=0x${(caps.fmt||0).toString(16)} ready=${caps.ready}`;
+    if (!caps.ready) {
+      log('Device reports low memory (no frame buffers). Cannot stream.');
+      setStatus('device low memory', 'bad');
+    }
+    updatePlayEnabled();
+  } catch (err) {
+    log('connect error: ' + err.message);
+    setStatus('disconnected', 'bad');
+  }
+};
+
+function updatePlayEnabled() {
+  const ready = conn.connected && streamer && streamer.caps && streamer.caps.ready;
+  $('play').disabled = !(ready && (frames.length || isVideo));
+}
+
+// ---- file loading ------------------------------------------------------
+
+const drop = $('drop');
+drop.onclick = () => $('file').click();
+drop.ondragover = (e) => { e.preventDefault(); drop.classList.add('over'); };
+drop.ondragleave = () => drop.classList.remove('over');
+drop.ondrop = (e) => {
+  e.preventDefault(); drop.classList.remove('over');
+  if (e.dataTransfer.files[0]) { loadFile(e.dataTransfer.files[0]); }
+};
+$('file').onchange = (e) => { if (e.target.files[0]) { loadFile(e.target.files[0]); } };
+
+async function loadFile(file) {
+  stopPlayback();
+  frames = []; isVideo = false; videoEl = null;
+  $('meta').textContent = 'Decoding ' + file.name + '…';
+
+  if (file.type === 'image/gif') {
+    await loadGif(file);
+  } else if (file.type.startsWith('video/')) {
+    await loadVideo(file);
+  } else {
+    $('meta').textContent = 'Unsupported file type: ' + file.type;
+    return;
+  }
+  updatePlayEnabled();
+}
+
+async function loadGif(file) {
+  const { parseGIF, decompressFrames } = await import('./vendor/gifuct.js');
+  const buf = await file.arrayBuffer();
+  const gif = parseGIF(buf);
+  const raw = decompressFrames(gif, true);
+
+  // gifuct gives patch frames; composite onto a full canvas progressively.
+  const work = document.createElement('canvas');
+  work.width = gif.lsd.width; work.height = gif.lsd.height;
+  const wctx = work.getContext('2d');
+  const full = wctx.createImageData(work.width, work.height);
+
+  let count = 0;
+  for (const f of raw) {
+    const patch = new ImageData(new Uint8ClampedArray(f.patch),
+      f.dims.width, f.dims.height);
+    // draw patch at its offset onto the working canvas
+    wctx.putImageData(patch, f.dims.left, f.dims.top);
+    // snapshot the composited frame, cover-fit to 240x240, encode
+    const rgba = drawToFrame(ctx, work, work.width, work.height);
+    frames.push(encodeFrame(rgba));
+    count++;
+    $('meta').textContent = `GIF: encoding frame ${count}/${raw.length}…`;
+  }
+  // show first frame in preview
+  if (frames.length) { previewFrames(); }
+  $('meta').textContent = `GIF: ${frames.length} frames, ${work.width}×${work.height} source`;
+}
+
+async function loadVideo(file) {
+  isVideo = true;
+  videoEl = document.createElement('video');
+  videoEl.src = URL.createObjectURL(file);
+  videoEl.muted = true; videoEl.loop = true; videoEl.playsInline = true;
+  await videoEl.play().catch(() => {});
+  videoEl.pause();
+  $('meta').textContent =
+    `Video: ${videoEl.videoWidth}×${videoEl.videoHeight}, live-encode per frame`;
+  // preview current frame
+  const rgba = drawToFrame(ctx, videoEl, videoEl.videoWidth || FRAME_W,
+    videoEl.videoHeight || FRAME_H);
+  void rgba;
+}
+
+// Render the first encoded frame to the preview canvas (decode 565 -> RGBA).
+function previewFrames() {
+  const f = frames[0];
+  const img = ctx.createImageData(FRAME_W, FRAME_H);
+  for (let i = 0; i < f.indices.length; i++) {
+    const idx = f.indices[i];
+    const lo = f.palette[idx * 2], hi = f.palette[idx * 2 + 1];
+    const c = (hi << 8) | lo;
+    const r = (c >> 11) & 0x1f, g = (c >> 5) & 0x3f, b = c & 0x1f;
+    img.data[i * 4]     = (r << 3) | (r >> 2);
+    img.data[i * 4 + 1] = (g << 2) | (g >> 4);
+    img.data[i * 4 + 2] = (b << 3) | (b >> 2);
+    img.data[i * 4 + 3] = 255;
+  }
+  ctx.putImageData(img, 0, 0);
+}
+
+// ---- playback ----------------------------------------------------------
+
+$('play').onclick = async () => {
+  if (!streamer) { return; }
+  $('play').disabled = true; $('stop').disabled = false;
+  try {
+    if (isVideo) {
+      await streamVideo();
+    } else {
+      await streamer.loop(frames, {
+        fps: 30,
+        onTick: (n, ms) => { $('fps').textContent =
+          `frame ${n} • ${ms.toFixed(0)} ms/frame • ${(1000 / ms).toFixed(1)} fps`; },
+      });
+    }
+  } catch (err) {
+    log('stream error: ' + err.message);
+  } finally {
+    $('stop').disabled = true; updatePlayEnabled();
+  }
+};
+
+$('stop').onclick = () => stopPlayback();
+
+function stopPlayback() {
+  if (streamer) { streamer.stop(); }
+  if (videoEl) { videoEl.pause(); }
+}
+
+// Live video: encode the current frame, push, advance. The device paces us —
+// we grab the newest frame each time the previous push completes.
+async function streamVideo() {
+  videoEl.currentTime = 0;
+  await videoEl.play().catch(() => {});
+  streamer.running = true;
+  let n = 0;
+  while (streamer.running && conn.connected) {
+    const t0 = performance.now();
+    const rgba = drawToFrame(ctx, videoEl, videoEl.videoWidth, videoEl.videoHeight);
+    const frame = encodeFrame(rgba);
+    await streamer.pushFrame(frame);
+    n++;
+    const ms = performance.now() - t0;
+    $('fps').textContent =
+      `frame ${n} • ${ms.toFixed(0)} ms/frame • ${(1000 / ms).toFixed(1)} fps`;
+  }
+}
+</script>
+</body>
+</html>

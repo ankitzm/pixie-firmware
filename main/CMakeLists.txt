@@ -7,6 +7,7 @@ idf_component_register(
     "panel-menu.c"
     "panel-gallery.c"
     "panel-space.c"
+    "panel-stream.c"
     "panel-tx.c"
     "utils.c"
 
