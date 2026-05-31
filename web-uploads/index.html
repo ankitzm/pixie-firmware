@@ -77,9 +77,8 @@
 <script type="module">
 import { FspConnection } from './ble.js';
 import { Streamer } from './stream.js';
-import { encodeFrame, drawToFit, setStreamMax, getStreamMax, FRAME_W, FRAME_H }
-  from './encode.js';
 
+const DISP = 240;  // device screen
 const $ = (id) => document.getElementById(id);
 const logEl = $('log');
 function log(msg) {
@@ -91,48 +90,39 @@ const conn = new FspConnection();
 conn.onLog = (t) => log('[dev] ' + t.trim());
 let streamer = null;
 
-// Preview canvas (shows the 240x240 letterboxed result the device displays).
 const canvas = $('preview');
 const ctx = canvas.getContext('2d', { willReadFrequently: true });
 
-// Off-screen work canvas, resized per-frame to the encode (fit) dimensions.
-const work = document.createElement('canvas');
-const wctx = work.getContext('2d', { willReadFrequently: true });
-
-let frames = [];   // encoded { palette, indices, w, h }
-let isVideo = false;
-let videoEl = null;
+let frames = [];   // [{ w, h, palette:Uint8Array(512), indices:Uint8Array(w*h) }]
+let fps = 10;
+let lastFile = null;
 
 function setStatus(text, cls) {
   const s = $('status'); s.textContent = text;
   s.className = 'pill' + (cls ? ' ' + cls : '');
 }
 
+// ---- connect -------------------------------------------------------------
+
 $('connect').onclick = async () => {
   try {
     setStatus('connecting…');
     const name = await conn.connect();
     setStatus('connected: ' + name, 'ok');
-    log('Connected to ' + name + '. Make sure the Pixie is on the Stream screen.');
+    log('Connected to ' + name + '. Open the Stream panel on the Pixie.');
     streamer = new Streamer(conn);
 
-    // Let Android finish service discovery + MTU exchange before the first
-    // GATT write; an immediate write-with-response can make the phone drop.
+    // Let Android finish discovery + MTU before the first write.
     await new Promise((r) => setTimeout(r, 600));
 
-    // Poll strmCaps until the device is on the Stream panel. The device
-    // replies "NOT READY" (code 2) from any other panel, so this lets you
-    // connect first and then navigate to Stream on the device.
+    // Poll caps until the device is on the Stream panel (replies NOT READY=2
+    // from any other screen).
     let caps = null;
     for (let attempt = 0; attempt < 30 && conn.connected; attempt++) {
-      try {
-        caps = await streamer.queryCaps();
-        break;
-      } catch (err) {
-        if (err.code === 2 /* NOT READY */) {
-          if (attempt === 0) {
-            log('Waiting… open the Stream panel on the Pixie (DOWN, then OK).');
-          }
+      try { caps = await streamer.queryCaps(); break; }
+      catch (err) {
+        if (err.code === 2) {
+          if (attempt === 0) log('Waiting… open the Stream panel (DOWN, then OK).');
           setStatus('waiting for Stream panel…');
           await new Promise((r) => setTimeout(r, 700));
           continue;
@@ -140,23 +130,13 @@ $('connect').onclick = async () => {
         throw err;
       }
     }
-
     if (!caps) {
-      log(conn.connected ? 'Gave up waiting for the Stream panel.'
-                         : 'Disconnected before Stream panel was ready.');
       setStatus(conn.connected ? 'not on Stream panel' : 'disconnected', 'bad');
       return;
     }
-
-    $('caps').textContent =
-      `${caps.w}×${caps.h} fmt=0x${(caps.fmt||0).toString(16)} ready=${caps.ready}`;
-    if (caps.ready) {
-      setStatus('ready to stream', 'ok');
-      log('Device ready: ' + JSON.stringify(caps));
-    } else {
-      log('Device reports low memory (no frame buffers). Cannot stream.');
-      setStatus('device low memory', 'bad');
-    }
+    setStatus(caps.ready ? 'ready to stream' : 'device low memory',
+      caps.ready ? 'ok' : 'bad');
+    log('Device ready: ' + JSON.stringify(caps));
     updatePlayEnabled();
   } catch (err) {
     log('connect error: ' + err.message);
@@ -166,10 +146,10 @@ $('connect').onclick = async () => {
 
 function updatePlayEnabled() {
   const ready = conn.connected && streamer && streamer.caps && streamer.caps.ready;
-  $('play').disabled = !(ready && (frames.length || isVideo));
+  $('play').disabled = !(ready && frames.length);
 }
 
-// ---- file loading ------------------------------------------------------
+// ---- file loading: the SERVER does all decode/resize/quantize ------------
 
 const drop = $('drop');
 drop.onclick = () => $('file').click();
@@ -180,91 +160,74 @@ drop.ondrop = (e) => {
   if (e.dataTransfer.files[0]) { loadFile(e.dataTransfer.files[0]); }
 };
 $('file').onchange = (e) => { if (e.target.files[0]) { loadFile(e.target.files[0]); } };
+$('res').onchange = () => { if (lastFile) { loadFile(lastFile); } };
 
-let lastFile = null;
-$('res').onchange = () => {
-  setStreamMax(parseInt($('res').value, 10));
-  // Re-decode the current GIF at the new resolution (video re-fits live).
-  if (lastFile && lastFile.type === 'image/gif') { loadFile(lastFile); }
-};
+// Parse the server's .pxa package:
+//   magic 'PXA1' | frameCount u16 | fps u16
+//   per frame: w u16 | h u16 | palette[512] | indices[w*h]   (little-endian)
+function parsePxa(buf) {
+  const dv = new DataView(buf);
+  if (dv.getUint32(0, false) !== 0x50584131 /* 'PXA1' */) {
+    throw new Error('bad package from server');
+  }
+  const count = dv.getUint16(4, true);
+  const f = dv.getUint16(6, true);
+  let o = 8;
+  const out = [];
+  for (let i = 0; i < count; i++) {
+    const w = dv.getUint16(o, true); o += 2;
+    const h = dv.getUint16(o, true); o += 2;
+    const palette = new Uint8Array(buf, o, 512); o += 512;
+    const indices = new Uint8Array(buf, o, w * h); o += w * h;
+    out.push({ w, h, palette, indices });
+  }
+  return { frames: out, fps: f };
+}
 
 async function loadFile(file) {
   stopPlayback();
   lastFile = file;
-  setStreamMax(parseInt($('res').value, 10));
-  frames = []; isVideo = false; videoEl = null;
-  $('meta').textContent = 'Decoding ' + file.name + '…';
-
-  if (file.type === 'image/gif') {
-    await loadGif(file);
-  } else if (file.type.startsWith('video/')) {
-    await loadVideo(file);
-  } else {
-    $('meta').textContent = 'Unsupported file type: ' + file.type;
-    return;
+  frames = [];
+  const max = parseInt($('res').value, 10);
+  $('meta').textContent = `Processing ${file.name} on server…`;
+  try {
+    const t0 = performance.now();
+    const resp = await fetch(
+      `/process?max=${max}&name=${encodeURIComponent(file.name)}`,
+      { method: 'POST', body: file });
+    if (!resp.ok) {
+      let msg = resp.statusText;
+      try { msg = (await resp.json()).error || msg; } catch (_) {}
+      throw new Error(msg);
+    }
+    const buf = await resp.arrayBuffer();
+    const parsed = parsePxa(buf);
+    frames = parsed.frames; fps = parsed.fps;
+    const ms = (performance.now() - t0).toFixed(0);
+    const f0 = frames[0];
+    if (f0) { previewFrame(f0); }
+    $('meta').textContent =
+      `${frames.length} frame(s) @ ${fps}fps, ${f0 ? f0.w + '×' + f0.h : '?'} ` +
+      `(server ${ms}ms, ${(buf.byteLength / 1024).toFixed(0)}KB)`;
+  } catch (err) {
+    $('meta').textContent = 'Server error: ' + err.message;
+    log('process error: ' + err.message +
+      (/ffmpeg/.test(err.message) ? ' — run: brew install ffmpeg' : ''));
   }
   updatePlayEnabled();
 }
 
-async function loadGif(file) {
-  const { parseGIF, decompressFrames } = await import('./vendor/gifuct.js');
-  const buf = await file.arrayBuffer();
-  const gif = parseGIF(buf);
-  const raw = decompressFrames(gif, true);
-
-  // Composite gifuct patch-frames onto a full-size canvas progressively.
-  const comp = document.createElement('canvas');
-  comp.width = gif.lsd.width; comp.height = gif.lsd.height;
-  const cctx = comp.getContext('2d', { willReadFrequently: true });
-
-  const t0 = performance.now();
-  let count = 0;
-  for (const f of raw) {
-    const patch = new ImageData(new Uint8ClampedArray(f.patch),
-      f.dims.width, f.dims.height);
-    cctx.putImageData(patch, f.dims.left, f.dims.top);
-    // Scale to fit dims (native aspect, longest side = stream max), encode.
-    const { rgba, w, h } = drawToFit(work, wctx, comp, comp.width, comp.height);
-    frames.push(encodeFrame(rgba, w, h));
-    count++;
-    if (count % 5 === 0) {
-      $('meta').textContent = `GIF: encoding ${count}/${raw.length}…`;
-      await new Promise((r) => setTimeout(r, 0)); // yield so UI stays responsive
-    }
-  }
-  if (frames.length) { previewFrames(); }
-  const ms = (performance.now() - t0).toFixed(0);
-  const fd = frames[0];
-  $('meta').textContent =
-    `GIF: ${frames.length} frames, ${comp.width}×${comp.height} → ${fd.w}×${fd.h} (${ms}ms)`;
-}
-
-async function loadVideo(file) {
-  isVideo = true;
-  videoEl = document.createElement('video');
-  videoEl.src = URL.createObjectURL(file);
-  videoEl.muted = true; videoEl.loop = true; videoEl.playsInline = true;
-  await videoEl.play().catch(() => {});
-  videoEl.pause();
-  $('meta').textContent =
-    `Video: ${videoEl.videoWidth}×${videoEl.videoHeight}, live-encode per frame`;
-}
-
-// Render an encoded frame (pal8 w x h) into the 240x240 preview canvas,
-// letterboxed exactly like the device does, so the preview matches the screen.
+// Render a pal8 frame into the 240x240 preview, letterboxed like the device.
 function previewFrame(f) {
-  const bg = { r: 0x10, g: 0x18, b: 0x20 };
-  const img = ctx.createImageData(FRAME_W, FRAME_H);
-  // fill background
-  for (let i = 0; i < FRAME_W * FRAME_H; i++) {
-    img.data[i * 4] = bg.r; img.data[i * 4 + 1] = bg.g;
-    img.data[i * 4 + 2] = bg.b; img.data[i * 4 + 3] = 255;
+  const img = ctx.createImageData(DISP, DISP);
+  for (let i = 0; i < DISP * DISP; i++) {
+    img.data[i * 4] = 0x10; img.data[i * 4 + 1] = 0x18;
+    img.data[i * 4 + 2] = 0x20; img.data[i * 4 + 3] = 255;
   }
-  // letterbox fit (same math as device)
   let fitW, fitH;
-  if (FRAME_W * f.h <= FRAME_H * f.w) { fitW = FRAME_W; fitH = Math.round(f.h * FRAME_W / f.w); }
-  else { fitH = FRAME_H; fitW = Math.round(f.w * FRAME_H / f.h); }
-  const oX = (FRAME_W - fitW) >> 1, oY = (FRAME_H - fitH) >> 1;
+  if (DISP * f.h <= DISP * f.w) { fitW = DISP; fitH = Math.round(f.h * DISP / f.w); }
+  else { fitH = DISP; fitW = Math.round(f.w * DISP / f.h); }
+  const oX = (DISP - fitW) >> 1, oY = (DISP - fitH) >> 1;
   for (let dy = 0; dy < fitH; dy++) {
     const sy = Math.min(f.h - 1, (dy * f.h / fitH) | 0);
     for (let dx = 0; dx < fitW; dx++) {
@@ -272,7 +235,7 @@ function previewFrame(f) {
       const idx = f.indices[sy * f.w + sx];
       const c = (f.palette[idx * 2 + 1] << 8) | f.palette[idx * 2];
       const r = (c >> 11) & 0x1f, g = (c >> 5) & 0x3f, b = c & 0x1f;
-      const o = ((oY + dy) * FRAME_W + oX + dx) * 4;
+      const o = ((oY + dy) * DISP + oX + dx) * 4;
       img.data[o] = (r << 3) | (r >> 2);
       img.data[o + 1] = (g << 2) | (g >> 4);
       img.data[o + 2] = (b << 3) | (b >> 2);
@@ -282,23 +245,20 @@ function previewFrame(f) {
   ctx.putImageData(img, 0, 0);
 }
 
-function previewFrames() { if (frames.length) { previewFrame(frames[0]); } }
-
-// ---- playback ----------------------------------------------------------
+// ---- playback ------------------------------------------------------------
 
 $('play').onclick = async () => {
-  if (!streamer) { return; }
+  if (!streamer || !frames.length) { return; }
   $('play').disabled = true; $('stop').disabled = false;
   try {
-    if (isVideo) {
-      await streamVideo();
-    } else {
-      await streamer.loop(frames, {
-        fps: 30,
-        onTick: (n, ms) => { $('fps').textContent =
-          `frame ${n} • ${ms.toFixed(0)} ms/frame • ${(1000 / ms).toFixed(1)} fps`; },
-      });
-    }
+    await streamer.loop(frames, {
+      fps,
+      onTick: (n, ms) => {
+        previewFrame(frames[(n - 1) % frames.length]);
+        $('fps').textContent =
+          `frame ${n} • ${ms.toFixed(0)} ms/frame • ${(1000 / ms).toFixed(1)} fps`;
+      },
+    });
   } catch (err) {
     log('stream error: ' + err.message);
   } finally {
@@ -307,32 +267,7 @@ $('play').onclick = async () => {
 };
 
 $('stop').onclick = () => stopPlayback();
-
-function stopPlayback() {
-  if (streamer) { streamer.stop(); }
-  if (videoEl) { videoEl.pause(); }
-}
-
-// Live video: encode the current frame, push, advance. The device paces us —
-// we grab the newest frame each time the previous push completes.
-async function streamVideo() {
-  videoEl.currentTime = 0;
-  await videoEl.play().catch(() => {});
-  streamer.running = true;
-  let n = 0;
-  while (streamer.running && conn.connected) {
-    const t0 = performance.now();
-    const { rgba, w, h } = drawToFit(work, wctx, videoEl,
-      videoEl.videoWidth, videoEl.videoHeight);
-    const frame = encodeFrame(rgba, w, h);
-    previewFrame(frame);
-    await streamer.pushFrame(frame);
-    n++;
-    const ms = performance.now() - t0;
-    $('fps').textContent =
-      `frame ${n} • ${ms.toFixed(0)} ms/frame • ${(1000 / ms).toFixed(1)} fps`;
-  }
-}
+function stopPlayback() { if (streamer) { streamer.stop(); } }
 </script>
 </body>
 </html>

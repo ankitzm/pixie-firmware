@@ -1,77 +1,87 @@
-# web-uploads — push GIFs / video to Firefly Pixie over BLE
+# web-uploads — push photos / GIFs / video to Firefly Pixie
 
-A static web page that streams 240×240 frames to the Pixie's **Stream** panel
-over Bluetooth using the device's Firefly Serial Protocol (FSP). Drop in a GIF or
-a video, the page decodes + quantizes each frame to the device's native **pal8**
-format and pushes it; the device displays it live.
+Drop in (almost) any image, GIF, or video. A small local **Python server** does
+all the heavy work — decode, resize-to-fit, and adaptive-palette quantize to the
+Pixie's native pal8 format. The browser is a dumb pipe: it uploads the raw file,
+gets back device-ready frames, and pushes them to the Pixie over Web Bluetooth.
+The **device does zero decode/quantize** — it just blits frames to the screen and
+nearest-neighbor upscales + letterboxes them to fill 240×240.
+
+```
+Browser            Python server (all the work)          Pixie (display only)
+───────            ────────────────────────────          ────────────────────
+pick file ─raw──▶  Pillow/ffmpeg: decode → resize →
+                   adaptive pal8 quantize → .pxa package
+       ◀─frames──
+push over ─Web Bluetooth (FSP)──────────────────────────▶ upscale + show
+```
 
 ## Requirements
 
-- **Chrome or Edge** (desktop or Android). Web Bluetooth is not in Safari/Firefox.
-- Served over **https:// or http://localhost** (Web Bluetooth requires a secure
-  context). Opening the file directly (`file://`) will not work.
-- Firmware built with the **Stream** panel (this repo) flashed to the device, and
-  the device sitting on the **Stream** menu item (it must be the active panel to
-  receive messages).
+- **Python 3 with Pillow + numpy.** On macOS the system one already has them:
+  `/usr/bin/python3`. No `pip install` needed.
+- **Chrome / Edge** for the page (Web Bluetooth). Android Chrome works.
+- **Video** (mp4/mov/webm…) additionally needs **ffmpeg** on PATH
+  (`brew install ffmpeg`). Photos and GIFs work without it.
+- Firmware with the **Stream** panel flashed; device sitting on the Stream screen.
 
-## Run it
+## Run
+
+Start the server with the Python that has Pillow (it also serves the web page):
 
 ```sh
-cd web-uploads
-python3 -m http.server 8000
-# open http://localhost:8000 in Chrome
+/usr/bin/python3 web-uploads/server.py
+# -> http://localhost:8000   (set PIXIE_PORT=NNNN to change the port)
 ```
 
-1. Click **Connect to Pixie**, pick "Firefly Pixie", and when prompted enter the
-   pairing passkey **123456**.
-2. Drop a GIF or video onto the page (or click to choose).
-3. Click **Stream & loop**. The device shows the frames; **Stop** halts.
+If port 8000 is busy (e.g. an old `python3 -m http.server`), stop that first or
+run `PIXIE_PORT=8011 /usr/bin/python3 web-uploads/server.py`.
 
-On the device, press the **Cancel** button (BTN1) to leave the Stream panel.
+Then in Chrome:
+1. Open `http://localhost:8000`.
+2. Click **Connect to Pixie**, pick "Firefly Pixie" (pair with passkey **123456**
+   if asked).
+3. On the Pixie: **DOWN → Stream → OK** (screen shows "Stream: waiting…").
+4. Drop a photo / GIF / video on the page. The server processes it; the preview
+   shows the letterboxed result.
+5. Pick a **Quality** (128 smoothest … 240 sharpest) and click **Stream & loop**.
 
-## How it works
+Press the Pixie's **Cancel** button (BTN1) to leave the Stream panel.
 
-- **Display is not the bottleneck — BLE is.** Expect roughly **1–2 fps** for
-  full-frame streaming. That's the radio, not the code: one 240×240 pal8 frame is
-  ~58 KB and BLE goodput on the ESP32-C3 is in the low hundreds of kbit/s. GIFs
-  loop fine (the browser re-sends frames); video is "live-ish", paced by the device.
-- **Frame format (pal8):** 256-entry RGB565 palette + 1 byte/pixel index. This is
-  half the size of RGB565 and is the GIF's native form. The device blob is
-  `[tag=0x0138, w, h, palette[256], pixels[240*240]]` (see `main/panel-stream.c`).
-- **Transport (FSP):** each RPC is `{v:1, id, method, params}` encoded as CBOR,
-  prefixed with a 32-byte SHA256, and sent in ≤506-byte chunks
-  (`CMD_START_MESSAGE` / `CMD_CONTINUE_MESSAGE`). One message in flight at a time.
-  Mirrors `components/firefly-hollows/src/task-ble.c`.
+## How it performs
 
-### Protocol (methods the Stream panel implements)
+- **Photos**: instant and perfectly smooth (one static frame).
+- **GIF / video**: each frame is pushed over BLE. Full-frame BLE throughput caps
+  animation at roughly **1–2 fps** — that's the radio, not the processing. Lower
+  the **Quality** to send fewer bytes per frame for smoother motion. (A future
+  upgrade can upload a whole clip to device flash and play it back locally at
+  10–20 fps; not in this version.)
+- **Compatibility**: any still format Pillow reads (JPEG/PNG/WebP/BMP/TIFF/…),
+  animated GIF, and — with ffmpeg — common video. Non-square media is preserved
+  at its aspect ratio and letterboxed on a clean dark background by the device.
 
-| Method      | params                              | reply                              |
-|-------------|-------------------------------------|------------------------------------|
-| `strmCaps`  | `{}`                                | `{ok, w, h, fmt, maxRows, ready}`  |
-| `strmBegin` | `{seq, pal:<512 bytes>}`            | `{ok, seq}` (or BUSY 0x91)         |
-| `strmRows`  | `{seq, y, h, data:<h*240 bytes>}`   | `{ok, y}`                          |
-| `strmShow`  | `{seq}`                             | `{ok, seq}` (or err "incomplete")  |
+## Wire format
 
-A frame = `strmBegin` (palette) → 5× `strmRows` (48-row strips) → `strmShow`.
+The server returns a `.pxa` package the browser parses and streams frame-by-frame:
+
+```
+header : 'PXA1' | frameCount u16 | fps u16
+frame  : w u16 | h u16 | palette[256]×RGB565-LE (512B) | indices[w*h] (1B/px)
+```
+
+Each frame maps 1:1 onto the device's pal8 blob. FSP methods used:
+`strmCaps` / `strmBegin{seq,w,h,pal}` / `strmRows{seq,y,h,data}` / `strmShow{seq}`
+(see `../main/panel-stream.c`). One FSP message in flight at a time; the device
+upscales + letterboxes each frame to 240×240.
 
 ## Files
 
-- `index.html` — UI, drop zone, preview canvas, playback control.
+- `server.py` — the preprocessing server (Pillow + optional ffmpeg). Serves the
+  page and the `/process` endpoint. **This is where all media work happens.**
+- `index.html` — UI: drop zone, quality selector, preview, playback.
 - `ble.js` — Web Bluetooth + FSP framing (chunking, SHA256, reassembly).
-- `cbor.js` — minimal CBOR encode/decode for the FSP envelope.
-- `encode.js` — RGBA → pal8 (median-cut quantizer) + 240×240 cover-fit.
+- `cbor.js` — minimal CBOR for the FSP envelope.
 - `stream.js` — frame orchestration (begin/rows/show, BUSY retry, pacing).
-- `vendor/` — pinned, self-contained build of
-  [`gifuct-js`](https://github.com/matt-way/gifuct-js) (MIT) for GIF decoding,
-  with its `js-binary-schema-parser` dependency inlined locally. No CDN at runtime,
-  no system installs.
 
-## Notes / limits
-
-- The device must be the **active panel** (on the Stream screen) to accept frames;
-  otherwise FSP returns "NOT READY".
-- Streaming uses RAM double-buffering on the device (no flash writes) — nothing is
-  stored; disconnecting stops playback. This is intentional: the C3 stalls display
-  reads while writing flash, so live streaming and flash storage are exclusive modes.
-- The quantizer is a straightforward median-cut; quality is fine for GIFs/video at
-  this size. Per-frame quantization is the main CPU cost in the browser.
+(The old browser-side GIF decoder and quantizer were removed — the server does
+that now, so the page stays tiny and nothing heavy runs on the phone.)
