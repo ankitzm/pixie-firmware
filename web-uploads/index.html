@@ -54,16 +54,15 @@
     <canvas id="preview" width="240" height="240"></canvas>
     <div>
       <div class="row">
-        <button id="play" disabled>Stream &amp; loop</button>
-        <button id="stop" class="secondary" disabled>Stop</button>
+        <button id="play" disabled>Upload &amp; play</button>
+        <button id="stop" class="secondary" disabled>Abort</button>
       </div>
       <div class="row">
-        <label class="stat">Quality:
+        <label class="stat">Max frames:
           <select id="res">
-            <option value="128">128 — smoothest</option>
-            <option value="160" selected>160 — balanced</option>
-            <option value="200">200 — sharper</option>
-            <option value="240">240 — sharpest, slowest</option>
+            <option value="30">30 — fast upload</option>
+            <option value="60" selected>60 — balanced</option>
+            <option value="120">120 — longest</option>
           </select>
         </label>
       </div>
@@ -76,25 +75,22 @@
 
 <script type="module">
 import { FspConnection } from './ble.js';
-import { Streamer } from './stream.js';
+import { Uploader, parsePxc } from './stream.js';
 
-const DISP = 240;  // device screen
+const DISP = 240;
+const FRAME_BYTES = 6 + 512 + DISP * DISP;  // 58118
 const $ = (id) => document.getElementById(id);
 const logEl = $('log');
-function log(msg) {
-  logEl.textContent += msg + '\n';
-  logEl.scrollTop = logEl.scrollHeight;
-}
+function log(msg) { logEl.textContent += msg + '\n'; logEl.scrollTop = logEl.scrollHeight; }
 
 const conn = new FspConnection();
 conn.onLog = (t) => log('[dev] ' + t.trim());
-let streamer = null;
+let up = null;
 
 const canvas = $('preview');
 const ctx = canvas.getContext('2d', { willReadFrequently: true });
 
-let frames = [];   // [{ w, h, palette:Uint8Array(512), indices:Uint8Array(w*h) }]
-let fps = 10;
+let pkg = null;       // parsed .pxc { frameCount, fps, frameBytes, body }
 let lastFile = null;
 
 function setStatus(text, cls) {
@@ -110,16 +106,12 @@ $('connect').onclick = async () => {
     const name = await conn.connect();
     setStatus('connected: ' + name, 'ok');
     log('Connected to ' + name + '. Open the Stream panel on the Pixie.');
-    streamer = new Streamer(conn);
+    up = new Uploader(conn);
+    await new Promise((r) => setTimeout(r, 600));   // let MTU settle
 
-    // Let Android finish discovery + MTU before the first write.
-    await new Promise((r) => setTimeout(r, 600));
-
-    // Poll caps until the device is on the Stream panel (replies NOT READY=2
-    // from any other screen).
     let caps = null;
     for (let attempt = 0; attempt < 30 && conn.connected; attempt++) {
-      try { caps = await streamer.queryCaps(); break; }
+      try { caps = await up.queryCaps(); break; }
       catch (err) {
         if (err.code === 2) {
           if (attempt === 0) log('Waiting… open the Stream panel (DOWN, then OK).');
@@ -134,8 +126,7 @@ $('connect').onclick = async () => {
       setStatus(conn.connected ? 'not on Stream panel' : 'disconnected', 'bad');
       return;
     }
-    setStatus(caps.ready ? 'ready to stream' : 'device low memory',
-      caps.ready ? 'ok' : 'bad');
+    setStatus(caps.ready ? 'ready' : 'device not ready', caps.ready ? 'ok' : 'bad');
     log('Device ready: ' + JSON.stringify(caps));
     updatePlayEnabled();
   } catch (err) {
@@ -145,55 +136,29 @@ $('connect').onclick = async () => {
 };
 
 function updatePlayEnabled() {
-  const ready = conn.connected && streamer && streamer.caps && streamer.caps.ready;
-  $('play').disabled = !(ready && frames.length);
+  const ready = conn.connected && up && up.caps && up.caps.ready;
+  $('play').disabled = !(ready && pkg && pkg.frameCount);
 }
 
-// ---- file loading: the SERVER does all decode/resize/quantize ------------
+// ---- file loading: server does ALL decode/resize/quantize ----------------
 
 const drop = $('drop');
 drop.onclick = () => $('file').click();
 drop.ondragover = (e) => { e.preventDefault(); drop.classList.add('over'); };
 drop.ondragleave = () => drop.classList.remove('over');
-drop.ondrop = (e) => {
-  e.preventDefault(); drop.classList.remove('over');
-  if (e.dataTransfer.files[0]) { loadFile(e.dataTransfer.files[0]); }
-};
-$('file').onchange = (e) => { if (e.target.files[0]) { loadFile(e.target.files[0]); } };
-$('res').onchange = () => { if (lastFile) { loadFile(lastFile); } };
-
-// Parse the server's .pxa package:
-//   magic 'PXA1' | frameCount u16 | fps u16
-//   per frame: w u16 | h u16 | palette[512] | indices[w*h]   (little-endian)
-function parsePxa(buf) {
-  const dv = new DataView(buf);
-  if (dv.getUint32(0, false) !== 0x50584131 /* 'PXA1' */) {
-    throw new Error('bad package from server');
-  }
-  const count = dv.getUint16(4, true);
-  const f = dv.getUint16(6, true);
-  let o = 8;
-  const out = [];
-  for (let i = 0; i < count; i++) {
-    const w = dv.getUint16(o, true); o += 2;
-    const h = dv.getUint16(o, true); o += 2;
-    const palette = new Uint8Array(buf, o, 512); o += 512;
-    const indices = new Uint8Array(buf, o, w * h); o += w * h;
-    out.push({ w, h, palette, indices });
-  }
-  return { frames: out, fps: f };
-}
+drop.ondrop = (e) => { e.preventDefault(); drop.classList.remove('over');
+  if (e.dataTransfer.files[0]) loadFile(e.dataTransfer.files[0]); };
+$('file').onchange = (e) => { if (e.target.files[0]) loadFile(e.target.files[0]); };
+$('res').onchange = () => { if (lastFile) loadFile(lastFile); };
 
 async function loadFile(file) {
-  stopPlayback();
-  lastFile = file;
-  frames = [];
+  lastFile = file; pkg = null;
   const max = parseInt($('res').value, 10);
   $('meta').textContent = `Processing ${file.name} on server…`;
+  updatePlayEnabled();
   try {
     const t0 = performance.now();
-    const resp = await fetch(
-      `/process?max=${max}&name=${encodeURIComponent(file.name)}`,
+    const resp = await fetch(`/process?max=${max}&name=${encodeURIComponent(file.name)}`,
       { method: 'POST', body: file });
     if (!resp.ok) {
       let msg = resp.statusText;
@@ -201,15 +166,15 @@ async function loadFile(file) {
       throw new Error(msg);
     }
     const buf = await resp.arrayBuffer();
-    const parsed = parsePxa(buf);
-    frames = parsed.frames; fps = parsed.fps;
+    pkg = parsePxc(buf);
     const ms = (performance.now() - t0).toFixed(0);
-    const f0 = frames[0];
-    if (f0) { previewFrame(f0); }
+    previewBlob(pkg.body, 0);
+    const mb = (pkg.frameCount * pkg.frameBytes / 1048576).toFixed(2);
     $('meta').textContent =
-      `${frames.length} frame(s) @ ${fps}fps, ${f0 ? f0.w + '×' + f0.h : '?'} ` +
-      `(server ${ms}ms, ${(buf.byteLength / 1024).toFixed(0)}KB)`;
+      `${pkg.frameCount} frame(s) @ ${pkg.fps}fps · ${mb}MB to upload ` +
+      `(server ${ms}ms)`;
   } catch (err) {
+    pkg = null;
     $('meta').textContent = 'Server error: ' + err.message;
     log('process error: ' + err.message +
       (/ffmpeg/.test(err.message) ? ' — run: brew install ffmpeg' : ''));
@@ -217,57 +182,53 @@ async function loadFile(file) {
   updatePlayEnabled();
 }
 
-// Render a pal8 frame into the 240x240 preview, letterboxed like the device.
-function previewFrame(f) {
+// Render a full 240x240 pal8 frame blob (at body[frameIdx*FRAME_BYTES]) into
+// the preview canvas. Blob layout: tag,w,h,palette[256],pixels.
+function previewBlob(body, frameIdx) {
+  const base = frameIdx * FRAME_BYTES;
+  const pal = body.subarray(base + 6, base + 6 + 512);
+  const px = body.subarray(base + 518, base + 518 + DISP * DISP);
   const img = ctx.createImageData(DISP, DISP);
   for (let i = 0; i < DISP * DISP; i++) {
-    img.data[i * 4] = 0x10; img.data[i * 4 + 1] = 0x18;
-    img.data[i * 4 + 2] = 0x20; img.data[i * 4 + 3] = 255;
-  }
-  let fitW, fitH;
-  if (DISP * f.h <= DISP * f.w) { fitW = DISP; fitH = Math.round(f.h * DISP / f.w); }
-  else { fitH = DISP; fitW = Math.round(f.w * DISP / f.h); }
-  const oX = (DISP - fitW) >> 1, oY = (DISP - fitH) >> 1;
-  for (let dy = 0; dy < fitH; dy++) {
-    const sy = Math.min(f.h - 1, (dy * f.h / fitH) | 0);
-    for (let dx = 0; dx < fitW; dx++) {
-      const sx = Math.min(f.w - 1, (dx * f.w / fitW) | 0);
-      const idx = f.indices[sy * f.w + sx];
-      const c = (f.palette[idx * 2 + 1] << 8) | f.palette[idx * 2];
-      const r = (c >> 11) & 0x1f, g = (c >> 5) & 0x3f, b = c & 0x1f;
-      const o = ((oY + dy) * DISP + oX + dx) * 4;
-      img.data[o] = (r << 3) | (r >> 2);
-      img.data[o + 1] = (g << 2) | (g >> 4);
-      img.data[o + 2] = (b << 3) | (b >> 2);
-      img.data[o + 3] = 255;
-    }
+    const idx = px[i];
+    const c = (pal[idx * 2 + 1] << 8) | pal[idx * 2];
+    const r = (c >> 11) & 0x1f, g = (c >> 5) & 0x3f, b = c & 0x1f;
+    img.data[i * 4] = (r << 3) | (r >> 2);
+    img.data[i * 4 + 1] = (g << 2) | (g >> 4);
+    img.data[i * 4 + 2] = (b << 3) | (b >> 2);
+    img.data[i * 4 + 3] = 255;
   }
   ctx.putImageData(img, 0, 0);
 }
 
-// ---- playback ------------------------------------------------------------
+// ---- upload + play -------------------------------------------------------
 
 $('play').onclick = async () => {
-  if (!streamer || !frames.length) { return; }
+  if (!up || !pkg) return;
   $('play').disabled = true; $('stop').disabled = false;
+  const t0 = performance.now();
   try {
-    await streamer.loop(frames, {
-      fps,
-      onTick: (n, ms) => {
-        previewFrame(frames[(n - 1) % frames.length]);
-        $('fps').textContent =
-          `frame ${n} • ${ms.toFixed(0)} ms/frame • ${(1000 / ms).toFixed(1)} fps`;
-      },
+    log(`Uploading ${pkg.frameCount} frames…`);
+    await up.upload(pkg, (done, total) => {
+      const pct = (done * 100 / total) | 0;
+      const kbps = done / 1024 / ((performance.now() - t0) / 1000);
+      $('fps').textContent = `upload ${pct}% · ${kbps.toFixed(0)} KB/s`;
+      setStatus(`uploading ${pct}%`, 'ok');
     });
+    const secs = ((performance.now() - t0) / 1000).toFixed(1);
+    log(`Upload done in ${secs}s — playing on device.`);
+    setStatus('playing on device', 'ok');
+    $('fps').textContent = `done in ${secs}s · device looping @ ${pkg.fps}fps`;
   } catch (err) {
-    log('stream error: ' + err.message);
+    log('upload error: ' + err.message);
+    setStatus('upload failed', 'bad');
   } finally {
-    $('stop').disabled = true; updatePlayEnabled();
+    $('stop').disabled = true;
+    updatePlayEnabled();
   }
 };
 
-$('stop').onclick = () => stopPlayback();
-function stopPlayback() { if (streamer) { streamer.stop(); } }
+$('stop').onclick = () => { if (up) up.abort(); };
 </script>
 </body>
 </html>

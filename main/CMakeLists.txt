@@ -8,4 +8,11 @@ idf_component_register(
 
   INCLUDE_DIRS
     ""
+
+  PRIV_REQUIRES
+    firefly-hollows
+    firefly-scene
+    firefly-display
+    firefly-ethers
+    esp_partition
 )

@@ -2,6 +2,7 @@
 #include <string.h>
 
 #include "esp_heap_caps.h"
+#include "esp_partition.h"
 
 #include "firefly-cbor.h"
 #include "firefly-hollows.h"
@@ -12,255 +13,195 @@
 #include "utils.h"
 
 
-// pal8 frame blob layout (matches the scene image renderer; see
-// components/firefly-scene/src/node-image.c _renderPal8):
+// "Upload-then-play" media panel.
 //
-//   offset 0   : uint16 tag       (0x0138; low byte 0x38 selects pal8)
-//   offset 2   : uint16 width     (240)
-//   offset 4   : uint16 height    (240)
-//   offset 6   : uint16 palette[256]   (RGB565, little-endian; 512 bytes)
-//   offset 518 : uint8  pixels[240*240]  (57600 bytes)
+// The Python server pre-renders an ENTIRE clip into full 240x240 pal8 frames
+// (it does all decode/resize/letterbox/quantize). The browser uploads those
+// frames into a flash "media" data partition over BLE (one-time, ~1 min for a
+// big clip). The device then plays the loop locally by reading each frame from
+// flash into a single 58KB RAM blob and pointing the scene image at it -- so
+// playback is smooth (10-20fps, decoupled from the radio) and the device does
+// ZERO image processing.
 //
-// The display blob is always 240x240. The browser streams frames at the
-// media's native (often smaller, non-square) resolution; the device
-// nearest-neighbor upscales each frame to fit inside 240x240 with the
-// correct aspect ratio (letterbox bars filled with the background color).
-// Smaller stream resolution => fewer bytes over BLE => smoother playback.
+// Why this shape (hard device constraints):
+//  - ~100KB free heap shared with NimBLE -> only ONE 58KB frame fits in RAM,
+//    so a whole animation can't live in RAM; it lives in flash.
+//  - Flash WRITES stall the cache (XIP code freezes), so upload and playback
+//    are separate phases. Flash READS don't stall, so playback reads are fine.
+//  - We use esp_partition_read (not mmap) to dodge the C3 shared-MMU-window
+//    limit entirely.
 
-#define DISP_W             (240)
-#define DISP_H             (240)
-#define PAL8_TAG           (0x0138)
+// Full 240x240 pal8 blob: [tag u16=0x0138, w u16, h u16, palette[256] u16,
+// pixels[240*240] u8]. = 6 + 512 + 57600 = 58118 bytes. Matches _renderPal8.
+#define DISP_W           (240)
+#define DISP_H           (240)
+#define PAL8_TAG         (0x0138)
+#define FRAME_BYTES      (58118)
 
-#define HEADER_BYTES       (6)
-#define PALETTE_BYTES      (512)
-#define PIXELS_OFFSET      (HEADER_BYTES + PALETTE_BYTES)   // 518
-#define PIXELS_BYTES       (DISP_W * DISP_H)                // 57600
-#define FRAME_BYTES        (PIXELS_OFFSET + PIXELS_BYTES)   // 58118
+#define SECTOR           (4096)
+#define MAX_CHUNK        (8192)   // bytes per clipChunk write (<= FSP 16KB msg)
 
-// Background palette index (filled with the clean bg color in initBlob).
-#define BG_INDEX           (0)
 
-// Max content frame dimensions we accept (keeps strip sizes sane; the wire
-// strip is contentW bytes/row, well under the 16KB FSP message cap).
-#define MAX_CONTENT_DIM    (240)
-#define MAX_STRIP_ROWS     (120)
-
+typedef enum Phase {
+    PhaseIdle = 0,     // waiting for a clip
+    PhaseUpload,       // receiving + writing to flash (no playback)
+    PhasePlay,         // looping from flash
+} Phase;
 
 typedef struct State {
     FfxScene scene;
     FfxNode image;
-
-    // Single 240x240 display blob (no double-buffer: holding two 240x240
-    // pal8 frames is 116KB and won't fit beside NimBLE on this ~100KB heap).
-    // Strips are upscaled directly into this blob as they arrive (a brief
-    // top-to-bottom "wipe" per frame, invisible at the ~1-2fps BLE rate).
-    uint8_t *blob;
-
-    // Current frame's content geometry + computed letterbox fit
-    uint32_t curSeq;
-    int contentW, contentH;          // source frame size from strmBegin
-    int fitW, fitH, offX, offY;      // scaled dest rect inside 240x240
-    uint16_t rowsGot;                // content rows received this frame
-
-    bool ready;
     FfxNode status;
+
+    // The single display/read buffer (58KB). Freed on Cancel.
+    uint8_t *blob;
+    bool ready;
+
+    const esp_partition_t *part;   // "media" data partition
+
+    Phase phase;
+
+    // Upload bookkeeping
+    uint32_t expectBytes;          // total bytes for the clip
+    uint32_t wroteBytes;           // bytes written so far
+
+    // Playback
+    uint16_t frameCount;
+    uint16_t fps;
+    uint16_t frameIdx;
+    uint32_t lastFrameTick;
 } State;
 
 
-// Compute the letterbox fit: uniform scale of (w x h) to fit inside 240x240,
-// centered. Verified against host tests (square/landscape/portrait/degenerate).
-static void computeFit(State *state, int w, int h) {
-    // scale = min(240/w, 240/h); pick dest dims by rounding.
-    // Use integer math: compare 240*h vs 240*w to choose limiting axis.
-    int fitW, fitH;
-    if ((long)DISP_W * h <= (long)DISP_H * w) {
-        // width-limited
-        fitW = DISP_W;
-        fitH = (int)(((long)h * DISP_W + w / 2) / w);
-    } else {
-        // height-limited
-        fitH = DISP_H;
-        fitW = (int)(((long)w * DISP_H + h / 2) / h);
-    }
-    if (fitW < 1) { fitW = 1; }
-    if (fitH < 1) { fitH = 1; }
-    if (fitW > DISP_W) { fitW = DISP_W; }
-    if (fitH > DISP_H) { fitH = DISP_H; }
-    state->fitW = fitW;
-    state->fitH = fitH;
-    state->offX = (DISP_W - fitW) / 2;
-    state->offY = (DISP_H - fitH) / 2;
+// 8x8 dark blob shown during upload / on the way out (always-valid static so
+// freeing the big blob can't cause a use-after-free during the slide-out).
+// _renderPal8 always reads 256 palette entries then pixels, so size it fully.
+static const uint16_t blankBlob[3 + 256 + 32] = {
+    PAL8_TAG, 8, 8,
+    [3] = 0x1082,   // palette[0] = dark slate; rest 0 -> every pixel index 0
+};
+
+
+static void initBlobHeader(uint8_t *buf) {
+    uint16_t *h = (uint16_t*)buf;
+    h[0] = PAL8_TAG; h[1] = DISP_W; h[2] = DISP_H;
+    uint16_t *pal = &h[3];
+    for (int i = 0; i < 256; i++) { pal[i] = 0x1082; }
+    memset(buf + 6 + 512, 0, DISP_W * DISP_H);
 }
 
-// Write the pal8 header, palette, and clear the whole frame to the background.
-static void initBlob(uint8_t *buf) {
-    uint16_t *hdr = (uint16_t*)buf;
-    hdr[0] = PAL8_TAG;
-    hdr[1] = DISP_W;
-    hdr[2] = DISP_H;
-
-    // Default palette: index 0 = clean dark background; the rest gray-ish
-    // until the first real palette arrives. Browser overwrites all 256 on
-    // strmBegin.
-    uint16_t *pal = &hdr[3];
-    pal[BG_INDEX] = 0x10a2;  // a soft dark slate (RGB565 ~ #101820)
-    for (int i = 1; i < 256; i++) { pal[i] = 0x10a2; }
-
-    memset(buf + PIXELS_OFFSET, BG_INDEX, PIXELS_BYTES);
-}
-
-// Clear the whole display area to the background index (called per frame so
-// letterbox bars and any shrinking content area stay clean).
-static void clearToBackground(State *state) {
-    memset(state->blob + PIXELS_OFFSET, BG_INDEX, PIXELS_BYTES);
+static void setStatus(State *state, const char *text) {
+    if (state->status) { ffx_sceneLabel_setText(state->status, text); }
 }
 
 
 //////////////////////////
-// Reply helpers
-//
-// Replies use numbers (1/0) for booleans, NOT ffx_cbor_appendBoolean: the
-// firmware's CBOR reader leaves info.data == NULL for booleans, and
-// ffx_cbor_dump() (run on every reply in sendMessage) then trips
-// assert(info.data != NULL) and panics. Numbers walk fine.
+// Replies (numbers only -- appendBoolean crashes the firmware CBOR reader)
 
 static void replyOk1(uint32_t id, const char *k, uint32_t v) {
     uint8_t buf[64];
-    FfxCborBuilder reply = ffx_cbor_build(buf, sizeof(buf));
-    ffx_cbor_appendMap(&reply, 2);
-    ffx_cbor_appendString(&reply, "ok");
-    ffx_cbor_appendNumber(&reply, 1);
-    ffx_cbor_appendString(&reply, k);
-    ffx_cbor_appendNumber(&reply, v);
-    ffx_sendReply(id, &reply);
+    FfxCborBuilder r = ffx_cbor_build(buf, sizeof(buf));
+    ffx_cbor_appendMap(&r, 2);
+    ffx_cbor_appendString(&r, "ok"); ffx_cbor_appendNumber(&r, 1);
+    ffx_cbor_appendString(&r, k); ffx_cbor_appendNumber(&r, v);
+    ffx_sendReply(id, &r);
 }
 
 static void replyCaps(State *state, uint32_t id) {
     uint8_t buf[96];
-    FfxCborBuilder reply = ffx_cbor_build(buf, sizeof(buf));
-    ffx_cbor_appendMap(&reply, 6);
-    ffx_cbor_appendString(&reply, "ok");
-    ffx_cbor_appendNumber(&reply, 1);
-    ffx_cbor_appendString(&reply, "w");
-    ffx_cbor_appendNumber(&reply, DISP_W);
-    ffx_cbor_appendString(&reply, "h");
-    ffx_cbor_appendNumber(&reply, DISP_H);
-    ffx_cbor_appendString(&reply, "maxDim");
-    ffx_cbor_appendNumber(&reply, MAX_CONTENT_DIM);
-    ffx_cbor_appendString(&reply, "maxRows");
-    ffx_cbor_appendNumber(&reply, MAX_STRIP_ROWS);
-    ffx_cbor_appendString(&reply, "ready");
-    ffx_cbor_appendNumber(&reply, state->ready ? 1 : 0);
-    ffx_sendReply(id, &reply);
+    FfxCborBuilder r = ffx_cbor_build(buf, sizeof(buf));
+    ffx_cbor_appendMap(&r, 5);
+    ffx_cbor_appendString(&r, "ok");        ffx_cbor_appendNumber(&r, 1);
+    ffx_cbor_appendString(&r, "frameBytes"); ffx_cbor_appendNumber(&r, FRAME_BYTES);
+    ffx_cbor_appendString(&r, "partBytes");  ffx_cbor_appendNumber(&r,
+      state->part ? state->part->size : 0);
+    ffx_cbor_appendString(&r, "chunk");      ffx_cbor_appendNumber(&r, MAX_CHUNK);
+    ffx_cbor_appendString(&r, "ready");      ffx_cbor_appendNumber(&r,
+      (state->ready && state->part) ? 1 : 0);
+    ffx_sendReply(id, &r);
 }
 
 
 //////////////////////////
-// Message dispatch
+// Upload protocol
 
-// strmBegin { seq, w, h, pal:<512 bytes> }
-static void onBegin(State *state, uint32_t id, FfxCborCursor params) {
-    FfxValueResult seq = ffx_cbor_getValue(ffx_cbor_followKey(params, "seq"));
-    FfxValueResult w = ffx_cbor_getValue(ffx_cbor_followKey(params, "w"));
-    FfxValueResult h = ffx_cbor_getValue(ffx_cbor_followKey(params, "h"));
-    FfxDataResult pal = ffx_cbor_getData(ffx_cbor_followKey(params, "pal"));
+// clipBegin { frames, fps, bytes }
+static void onBegin(State *state, uint32_t id, FfxCborCursor p) {
+    FfxValueResult frames = ffx_cbor_getValue(ffx_cbor_followKey(p, "frames"));
+    FfxValueResult fps = ffx_cbor_getValue(ffx_cbor_followKey(p, "fps"));
+    FfxValueResult bytes = ffx_cbor_getValue(ffx_cbor_followKey(p, "bytes"));
 
-    if (seq.error || w.error || h.error || pal.error ||
-        pal.length != PALETTE_BYTES ||
-        w.value < 1 || w.value > MAX_CONTENT_DIM ||
-        h.value < 1 || h.value > MAX_CONTENT_DIM) {
+    if (frames.error || fps.error || bytes.error || !state->part ||
+        frames.value < 1 || frames.value > 1000 ||
+        bytes.value != (uint64_t)frames.value * FRAME_BYTES ||
+        bytes.value > state->part->size) {
         ffx_sendErrorReply(id, 84, "bad begin");
         return;
     }
 
-    // Install the new palette into the blob header.
-    memcpy(state->blob + HEADER_BYTES, pal.bytes, PALETTE_BYTES);
+    state->phase = PhaseUpload;
+    state->expectBytes = (uint32_t)bytes.value;
+    state->wroteBytes = 0;
+    state->frameCount = (uint16_t)frames.value;
+    state->fps = (uint16_t)(fps.value ? fps.value : 10);
+    state->frameIdx = 0;
 
-    int newW = (int)w.value, newH = (int)h.value;
-    bool geometryChanged = (newW != state->contentW || newH != state->contentH);
-
-    state->curSeq = (uint32_t)seq.value;
-    state->contentW = newW;
-    state->contentH = newH;
-    state->rowsGot = 0;
-    computeFit(state, newW, newH);
-
-    // Only clear when the fit geometry changes (first frame, or aspect/size
-    // change). Otherwise the content area fully overwrites itself each frame
-    // and the letterbox bars are already clean -- so we avoid flashing the
-    // whole screen to background on every frame.
-    if (geometryChanged) { clearToBackground(state); }
-
-    replyOk1(id, "seq", state->curSeq);
-}
-
-// strmRows { seq, y, h, data:<h*contentW bytes> }
-// Upscale this content strip's rows directly into the display blob.
-static void onRows(State *state, uint32_t id, FfxCborCursor params) {
-    FfxValueResult seq = ffx_cbor_getValue(ffx_cbor_followKey(params, "seq"));
-    FfxValueResult y = ffx_cbor_getValue(ffx_cbor_followKey(params, "y"));
-    FfxValueResult h = ffx_cbor_getValue(ffx_cbor_followKey(params, "h"));
-    FfxDataResult data = ffx_cbor_getData(ffx_cbor_followKey(params, "data"));
-
-    if (seq.error || y.error || h.error || data.error) {
-        ffx_sendErrorReply(id, 84, "bad rows");
+    // Erase the sectors we'll fill (rounded up). One up-front stall.
+    size_t eraseLen = (state->expectBytes + SECTOR - 1) & ~(SECTOR - 1);
+    setStatus(state, "Uploading 0%");
+    esp_err_t err = esp_partition_erase_range(state->part, 0, eraseLen);
+    if (err != ESP_OK) {
+        state->phase = PhaseIdle;
+        ffx_sendErrorReply(id, 0x8f, "erase failed");
         return;
     }
 
-    int cW = state->contentW, cH = state->contentH;
+    replyOk1(id, "frames", state->frameCount);
+}
 
-    if ((uint32_t)seq.value != state->curSeq ||
-        h.value == 0 || h.value > MAX_STRIP_ROWS ||
-        (int)(y.value + h.value) > cH ||
-        data.length != h.value * (size_t)cW) {
-        ffx_sendErrorReply(id, 85, "reject rows");
+// clipChunk { off, data }  -- write a clip byte-range to flash
+static void onChunk(State *state, uint32_t id, FfxCborCursor p) {
+    FfxValueResult off = ffx_cbor_getValue(ffx_cbor_followKey(p, "off"));
+    FfxDataResult data = ffx_cbor_getData(ffx_cbor_followKey(p, "data"));
+
+    if (state->phase != PhaseUpload || off.error || data.error ||
+        (off.value & 0x3) || (data.length & 0x3) ||   // 4-byte aligned
+        data.length == 0 || data.length > MAX_CHUNK ||
+        off.value + data.length > state->part->size) {
+        ffx_sendErrorReply(id, 84, "bad chunk");
         return;
     }
 
-    const uint8_t *src = data.bytes;          // h.value rows of cW bytes
-    int srcY0 = (int)y.value;
-    int srcRows = (int)h.value;
-
-    // Destination rows that map to this content-row range. A dest row dy
-    // (0..fitH-1) samples content row sy = dy*cH/fitH. We render every dest
-    // row whose sy falls within [srcY0, srcY0+srcRows).
-    int fitW = state->fitW, fitH = state->fitH;
-    int oX = state->offX, oY = state->offY;
-    uint8_t *blobPx = state->blob + PIXELS_OFFSET;
-
-    for (int dy = 0; dy < fitH; dy++) {
-        int sy = (int)((long)dy * cH / fitH);
-        if (sy < srcY0 || sy >= srcY0 + srcRows) { continue; }
-        const uint8_t *srow = &src[(sy - srcY0) * cW];
-        uint8_t *drow = &blobPx[(oY + dy) * DISP_W + oX];
-        for (int dx = 0; dx < fitW; dx++) {
-            int sx = (int)((long)dx * cW / fitW);
-            if (sx >= cW) { sx = cW - 1; }
-            drow[dx] = srow[sx];
-        }
+    esp_err_t err = esp_partition_write(state->part, (size_t)off.value,
+      data.bytes, data.length);
+    if (err != ESP_OK) {
+        ffx_sendErrorReply(id, 0x8f, "write failed");
+        return;
     }
 
-    state->rowsGot += srcRows;
-    replyOk1(id, "y", (uint32_t)y.value);
+    state->wroteBytes = (uint32_t)off.value + data.length;
+    uint32_t pct = state->expectBytes ?
+      (state->wroteBytes * 100 / state->expectBytes) : 0;
+    char msg[24];
+    snprintf(msg, sizeof(msg), "Uploading %lu%%", (unsigned long)pct);
+    setStatus(state, msg);
+
+    replyOk1(id, "off", (uint32_t)off.value);
 }
 
-// strmShow { seq } -> the frame is already painted into the blob (per-strip),
-// so just acknowledge. The renderer is already showing the blob live.
-static void onShow(State *state, uint32_t id, FfxCborCursor params) {
-    FfxValueResult seq = ffx_cbor_getValue(ffx_cbor_followKey(params, "seq"));
-
-    if (seq.error || (uint32_t)seq.value != state->curSeq ||
-        state->rowsGot < state->contentH) {
+// clipPlay { } -- finish upload, start looping from flash
+static void onPlay(State *state, uint32_t id, FfxCborCursor p) {
+    if (state->phase != PhaseUpload || state->wroteBytes < state->expectBytes) {
         ffx_sendErrorReply(id, 85, "incomplete");
         return;
     }
-
-    if (state->status) {
-        ffx_sceneNode_setHidden(state->status, true);
-        state->status = NULL;
-    }
-
-    replyOk1(id, "seq", (uint32_t)seq.value);
+    // Load the first frame and begin playback.
+    esp_partition_read(state->part, 0, state->blob, FRAME_BYTES);
+    state->frameIdx = (state->frameCount > 1) ? 1 : 0;
+    state->lastFrameTick = ticks();
+    state->phase = PhasePlay;
+    if (state->status) { ffx_sceneNode_setHidden(state->status, true); }
+    replyOk1(id, "frames", state->frameCount);
 }
 
 static void onMessage(FfxEvent event, FfxEventProps props, void *_state) {
@@ -269,22 +210,40 @@ static void onMessage(FfxEvent event, FfxEventProps props, void *_state) {
     const char *method = props.message.method;
     FfxCborCursor params = *props.message.params;
 
-    if (!state->ready) {
-        ffx_sendErrorReply(id, 50, "no memory");
+    if (!state->ready || !state->part) {
+        ffx_sendErrorReply(id, 50, "no memory/partition");
         return;
     }
 
-    if (strcmp(method, "strmCaps") == 0) {
-        replyCaps(state, id);
-    } else if (strcmp(method, "strmBegin") == 0) {
-        onBegin(state, id, params);
-    } else if (strcmp(method, "strmRows") == 0) {
-        onRows(state, id, params);
-    } else if (strcmp(method, "strmShow") == 0) {
-        onShow(state, id, params);
-    } else {
-        ffx_sendErrorReply(id, 1, "unsupported");
+    if (strcmp(method, "clipCaps") == 0)       { replyCaps(state, id); }
+    else if (strcmp(method, "clipBegin") == 0) { onBegin(state, id, params); }
+    else if (strcmp(method, "clipChunk") == 0) { onChunk(state, id, params); }
+    else if (strcmp(method, "clipPlay") == 0)  { onPlay(state, id, params); }
+    else { ffx_sendErrorReply(id, 1, "unsupported"); }
+}
+
+
+//////////////////////////
+// Playback (loops frames from flash into the RAM blob)
+
+static void onRender(FfxEvent event, FfxEventProps props, void *_state) {
+    State *state = _state;
+    if (state->phase != PhasePlay || !state->blob || state->frameCount == 0) {
+        return;
     }
+
+    uint32_t now = ticks();
+    uint32_t interval = 1000 / (state->fps ? state->fps : 10);
+    if ((now - state->lastFrameTick) < interval) { return; }
+    state->lastFrameTick = now;
+
+    // Read the next frame from flash into the display blob. Flash reads don't
+    // stall the cache; ~1.5ms for 58KB. Single buffer -> a brief tear is
+    // possible at the frame boundary, acceptable at these rates.
+    esp_partition_read(state->part, (size_t)state->frameIdx * FRAME_BYTES,
+      state->blob, FRAME_BYTES);
+    state->frameIdx++;
+    if (state->frameIdx >= state->frameCount) { state->frameIdx = 0; }
 }
 
 
@@ -292,7 +251,20 @@ static void onMessage(FfxEvent event, FfxEventProps props, void *_state) {
 // Input
 
 static void onKeys(FfxEvent event, FfxEventProps props, void *_state) {
+    State *state = _state;
     if (props.keys.down & FfxKeyCancel) {
+        // Clean up RAM on the way out (point 5). Repoint the image at a static
+        // blank first so the slide-out animation never reads the freed blob,
+        // wait one+ render pass, then free.
+        state->phase = PhaseIdle;
+        if (state->blob) {
+            if (state->image) {
+                ffx_sceneImage_setData(state->image, blankBlob, sizeof(blankBlob));
+            }
+            delay(50);
+            heap_caps_free(state->blob);
+            state->blob = NULL;
+        }
         ffx_popPanel(0);
     }
 }
@@ -304,13 +276,14 @@ static void onKeys(FfxEvent event, FfxEventProps props, void *_state) {
 static int initFunc(FfxScene scene, FfxNode node, void *_state, void *arg) {
     State *state = _state;
     state->scene = scene;
+    state->phase = PhaseIdle;
 
-    // One 240x240 display blob. ~58KB; must coexist with NimBLE on the
-    // ~100KB heap, so we never allocate a second.
+    state->part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, 0x40, "media");
+
     size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
-    printf("[stream] heap: largestBlock=%u free=%u need=%u\n",
+    printf("[stream] heap: largestBlock=%u free=%u need=%u part=%s\n",
       (unsigned)largest, (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),
-      (unsigned)FRAME_BYTES);
+      (unsigned)FRAME_BYTES, state->part ? "yes" : "MISSING");
 
     if (largest >= FRAME_BYTES) {
         state->blob = heap_caps_malloc(FRAME_BYTES, MALLOC_CAP_8BIT);
@@ -318,14 +291,17 @@ static int initFunc(FfxScene scene, FfxNode node, void *_state, void *arg) {
     state->ready = (state->blob != NULL);
 
     if (state->ready) {
-        initBlob(state->blob);
+        initBlobHeader(state->blob);
         state->image = ffx_scene_createImage(scene, (const uint16_t*)state->blob,
           FRAME_BYTES);
         ffx_sceneGroup_appendChild(node, state->image);
     }
 
-    FfxNode label = ffx_scene_createLabel(scene, FfxFontMedium,
-      state->ready ? "Stream: waiting..." : "Stream: low memory");
+    const char *msg = "Stream: ready";
+    if (!state->ready) { msg = "Stream: low memory"; }
+    else if (!state->part) { msg = "Stream: no media part"; }
+
+    FfxNode label = ffx_scene_createLabel(scene, FfxFontMedium, msg);
     state->status = label;
     ffx_sceneGroup_appendChild(node, label);
     ffx_sceneNode_setPosition(label, ffx_point(120, 120));
@@ -333,6 +309,7 @@ static int initFunc(FfxScene scene, FfxNode node, void *_state, void *arg) {
     ffx_sceneLabel_setOutlineColor(label, ffx_color_rgb(0, 0, 0));
 
     ffx_onEvent(FfxEventMessage, onMessage, state);
+    ffx_onEvent(FfxEventRenderScene, onRender, state);
     ffx_onEvent(FfxEventKeys, onKeys, state);
 
     return 0;

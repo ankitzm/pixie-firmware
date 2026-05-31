@@ -33,90 +33,83 @@ except ImportError:
     sys.exit("Pillow not found. Run with a python3 that has Pillow, e.g.\n"
              "  /usr/bin/python3 web-uploads/server.py")
 
-import numpy as np
-
 HERE = os.path.dirname(os.path.abspath(__file__))
 PORT = int(os.environ.get("PIXIE_PORT", "8000"))
 
-# Device screen is 240x240. The device upscales + letterboxes, so we emit
-# frames at the media's native aspect with the longest side capped here.
-DEFAULT_MAX = 160
-HARD_MAX = 240
+# Device screen is 240x240. We pre-render FULL 240x240 letterboxed frames so
+# the device does zero scaling -- it just stores them in flash and blits them.
+DISP = 240
+FRAME_BYTES = 6 + 512 + DISP * DISP   # tag,w,h + palette[256] + pixels = 58118
 
-# Cap total frames so a clip can't take forever to push over BLE.
+# Device media partition is ~7.9MB -> ~135 full frames. Cap below that.
 MAX_FRAMES = 120
+
+# Background for letterbox bars (dark slate, matches the device).
+BG = (0x10, 0x18, 0x20)
 
 FFMPEG = shutil.which("ffmpeg")
 
 
 # ---- pal8 conversion -------------------------------------------------------
 
-def fit_dims(w, h, longest):
-    longest = max(16, min(HARD_MAX, longest))
-    big = max(w, h)
-    if big <= longest:
-        return w, h
-    scale = longest / big
-    return max(1, round(w * scale)), max(1, round(h * scale))
+def letterbox_240(rgb_img):
+    """Scale an RGB image to fit inside 240x240 preserving aspect, centered on
+    the background color. Returns a 240x240 RGB image."""
+    w, h = rgb_img.width, rgb_img.height
+    scale = min(DISP / w, DISP / h)
+    nw, nh = max(1, round(w * scale)), max(1, round(h * scale))
+    scaled = rgb_img.resize((nw, nh), Image.LANCZOS)
+    canvas = Image.new("RGB", (DISP, DISP), BG)
+    canvas.paste(scaled, ((DISP - nw) // 2, (DISP - nh) // 2))
+    return canvas
 
 
-def quantize_frame(rgb_img, longest):
-    """RGB PIL image -> (w, h, palette_bytes(512), index_bytes(w*h)).
+def frame_blob(rgb_img):
+    """RGB image -> a complete 58118-byte device pal8 blob:
+    [tag u16, w=240, h=240, palette[256] u16 LE, pixels[240*240] u8].
+    The device blits this directly -- no scaling on-device."""
+    canvas = letterbox_240(rgb_img)
+    pal_img = canvas.quantize(colors=256, method=Image.MEDIANCUT, dither=Image.NONE)
+    indices = pal_img.tobytes()  # 240*240 bytes
 
-    Uses Pillow's adaptive median-cut palette (far better color than a fixed
-    palette), then converts the RGB888 palette to little-endian RGB565.
-    """
-    w, h = fit_dims(rgb_img.width, rgb_img.height, longest)
-    if (w, h) != (rgb_img.width, rgb_img.height):
-        rgb_img = rgb_img.resize((w, h), Image.LANCZOS)
-
-    # Adaptive 256-color palette, no dithering (cleaner on a small screen).
-    pal_img = rgb_img.quantize(colors=256, method=Image.MEDIANCUT, dither=Image.NONE)
-
-    # Indices, one byte per pixel, row-major.
-    indices = pal_img.tobytes()  # len == w*h
-
-    # Palette: PIL gives a flat [r,g,b, r,g,b, ...] up to 256*3.
     pal = pal_img.getpalette() or []
     pal = pal[: 256 * 3] + [0] * (256 * 3 - len(pal))
-    palette = bytearray(512)
+
+    out = bytearray(FRAME_BYTES)
+    struct.pack_into("<HHH", out, 0, 0x0138, DISP, DISP)  # tag, w, h
     for i in range(256):
         r, g, b = pal[i * 3], pal[i * 3 + 1], pal[i * 3 + 2]
-        c = ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3)  # RGB565
-        palette[i * 2] = c & 0xFF
-        palette[i * 2 + 1] = (c >> 8) & 0xFF
-
-    return w, h, bytes(palette), indices
+        c = ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3)
+        struct.pack_into("<H", out, 6 + i * 2, c)
+    out[6 + 512: 6 + 512 + len(indices)] = indices
+    return bytes(out)
 
 
 # ---- decoders --------------------------------------------------------------
 
-def decode_image_or_gif(data, longest):
-    """Return a list of (w,h,palette,indices) frames + fps."""
+def decode_image_or_gif(data, _longest):
+    """Return a list of 58118-byte frame blobs + fps."""
     img = Image.open(io.BytesIO(data))
     frames = []
     fps = 10
 
-    is_animated = getattr(img, "is_animated", False)
-    if is_animated:
-        # Use durations to estimate fps; default 10.
+    if getattr(img, "is_animated", False):
         durations = []
         for frame in ImageSequence.Iterator(img):
-            rgb = frame.convert("RGB")  # PIL composites disposal internally
-            frames.append(quantize_frame(rgb, longest))
+            frames.append(frame_blob(frame.convert("RGB")))
             durations.append(frame.info.get("duration", 100) or 100)
             if len(frames) >= MAX_FRAMES:
                 break
         avg_ms = sum(durations) / len(durations) if durations else 100
         fps = max(1, min(30, round(1000 / avg_ms)))
     else:
-        frames.append(quantize_frame(img.convert("RGB"), longest))
+        frames.append(frame_blob(img.convert("RGB")))
 
     return frames, fps
 
 
-def decode_video(data, suffix, longest):
-    """Use ffmpeg to extract frames (capped), then quantize each."""
+def decode_video(data, suffix, _longest):
+    """Use ffmpeg to extract frames (capped), then build frame blobs."""
     if not FFMPEG:
         raise RuntimeError("video needs ffmpeg (brew install ffmpeg)")
 
@@ -124,7 +117,6 @@ def decode_video(data, suffix, longest):
         inp = os.path.join(td, "in" + suffix)
         with open(inp, "wb") as f:
             f.write(data)
-        # Extract up to MAX_FRAMES at ~10fps as PNGs.
         out = os.path.join(td, "f%04d.png")
         subprocess.run(
             [FFMPEG, "-i", inp, "-vf", "fps=10", "-frames:v", str(MAX_FRAMES),
@@ -133,10 +125,9 @@ def decode_video(data, suffix, longest):
         )
         frames = []
         for name in sorted(os.listdir(td)):
-            if not name.endswith(".png"):
-                continue
-            with Image.open(os.path.join(td, name)) as im:
-                frames.append(quantize_frame(im.convert("RGB"), longest))
+            if name.endswith(".png"):
+                with Image.open(os.path.join(td, name)) as im:
+                    frames.append(frame_blob(im.convert("RGB")))
         if not frames:
             raise RuntimeError("ffmpeg produced no frames")
         return frames, 10
@@ -145,19 +136,19 @@ def decode_video(data, suffix, longest):
 # ---- binary package --------------------------------------------------------
 
 def pack(frames, fps):
-    """Pack frames into the .pxa wire format the browser parses.
+    """Pack into the .pxc package the browser uploads to device flash.
 
-    Header:  magic 'PXA1' | frameCount u16 | fps u16
-    Frame:   w u16 | h u16 | palette[512] | indices[w*h]
-    All little-endian.
+    Header:  magic 'PXC1' | frameCount u16 | fps u16 | frameBytes u32
+    Body:    frameCount * frameBytes  (each = a complete 240x240 pal8 blob)
+    All little-endian. The body is exactly what gets written to flash; the
+    device reads frame i at offset i*frameBytes.
     """
     buf = io.BytesIO()
-    buf.write(b"PXA1")
-    buf.write(struct.pack("<HH", len(frames), fps))
-    for (w, h, palette, indices) in frames:
-        buf.write(struct.pack("<HH", w, h))
-        buf.write(palette)
-        buf.write(indices)
+    buf.write(b"PXC1")
+    buf.write(struct.pack("<HHI", len(frames), fps, FRAME_BYTES))
+    for blob in frames:
+        assert len(blob) == FRAME_BYTES
+        buf.write(blob)
     return buf.getvalue()
 
 
@@ -180,7 +171,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/caps":
             return self._send(200, json.dumps({
                 "ffmpeg": bool(FFMPEG), "maxFrames": MAX_FRAMES,
-                "defaultMax": DEFAULT_MAX,
+                "frameBytes": FRAME_BYTES,
             }).encode(), "application/json")
 
         # Serve static files from this directory (the webapp).
@@ -203,25 +194,30 @@ class Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", "0"))
         data = self.rfile.read(length)
 
-        # Query params: ?max=160&name=foo.gif
+        # Query params: ?max=<frame cap>&name=foo.gif
         from urllib.parse import urlparse, parse_qs
         q = parse_qs(urlparse(self.path).query)
-        longest = int(q.get("max", [DEFAULT_MAX])[0])
+        cap = max(1, min(MAX_FRAMES, int(q.get("max", [MAX_FRAMES])[0])))
         name = q.get("name", ["upload"])[0].lower()
 
         try:
             ext = os.path.splitext(name)[1]
             if ext in (".mp4", ".mov", ".webm", ".avi", ".mkv", ".m4v"):
-                frames, fps = decode_video(data, ext, longest)
+                frames, fps = decode_video(data, ext, 0)
             else:
-                frames, fps = decode_image_or_gif(data, longest)
+                frames, fps = decode_image_or_gif(data, 0)
         except Exception as e:  # noqa: BLE001
             msg = json.dumps({"error": str(e)}).encode()
             return self._send(400, msg, "application/json")
 
+        # Cap frame count (evenly decimate) to bound upload size/time.
+        if len(frames) > cap:
+            step = len(frames) / cap
+            frames = [frames[int(i * step)] for i in range(cap)]
+
         pkg = pack(frames, fps)
         print(f"[process] {name}: {len(frames)} frame(s) @ {fps}fps, "
-              f"{len(pkg)} bytes")
+              f"{len(pkg)} bytes ({len(pkg)/1048576:.2f}MB)")
         return self._send(200, pkg)
 
     def log_message(self, *args):
