@@ -2,29 +2,25 @@
 """
 Firefly Pixie media preprocessing server.
 
-Does ALL the heavy lifting off-device: decode (any Pillow-supported image or
-GIF; video via ffmpeg if installed) -> resize to fit -> adaptive-palette
-quantize to the device's native pal8 format -> pack into a compact binary the
-browser forwards over BLE. The browser becomes a dumb pipe; the device does
-zero decode/quantize.
+Does the heavy lifting off-device: resize/letterbox to 240x240 + adaptive
+quantize to the device's native pal8 format -> pack the whole clip into one
+binary the browser uploads to device flash.
 
-Run with the interpreter that has Pillow + numpy (on macOS that's the system
-python3):
+- Images & GIFs: decoded fully here with Pillow.
+- Video: the BROWSER decodes frames with its built-in codecs (no ffmpeg) and
+  POSTs raw RGB frames to ?mode=frames; we only quantize them. This keeps the
+  server portable -- Pillow is the only dependency, no machine-specific ffmpeg.
+
+Run with a python3 that has Pillow (macOS system python3 already does):
     /usr/bin/python3 web-uploads/server.py
-then open http://localhost:8000
-
-No third-party install needed (uses stdlib http.server + Pillow + numpy).
-Video formats additionally require `ffmpeg` on PATH (brew install ffmpeg).
+then open http://localhost:8000   (PIXIE_PORT=NNNN to change port)
 """
 
 import io
 import os
 import json
-import shutil
 import struct
-import subprocess
 import sys
-import tempfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 try:
@@ -41,13 +37,11 @@ PORT = int(os.environ.get("PIXIE_PORT", "8000"))
 DISP = 240
 FRAME_BYTES = 6 + 512 + DISP * DISP   # tag,w,h + palette[256] + pixels = 58118
 
-# Device media partition is ~7.9MB -> ~135 full frames. Cap below that.
-MAX_FRAMES = 120
+# Device media partition is ~7.9MB / 58118 = 143 full frames. That's the cap.
+MAX_FRAMES = 143
 
 # Background for letterbox bars (dark slate, matches the device).
 BG = (0x10, 0x18, 0x20)
-
-FFMPEG = shutil.which("ffmpeg")
 
 
 # ---- pal8 conversion -------------------------------------------------------
@@ -64,11 +58,10 @@ def letterbox_240(rgb_img):
     return canvas
 
 
-def frame_blob(rgb_img):
-    """RGB image -> a complete 58118-byte device pal8 blob:
+def frame_blob_from_240(canvas):
+    """A 240x240 RGB image -> a complete 58118-byte device pal8 blob:
     [tag u16, w=240, h=240, palette[256] u16 LE, pixels[240*240] u8].
     The device blits this directly -- no scaling on-device."""
-    canvas = letterbox_240(rgb_img)
     pal_img = canvas.quantize(colors=256, method=Image.MEDIANCUT, dither=Image.NONE)
     indices = pal_img.tobytes()  # 240*240 bytes
 
@@ -83,6 +76,11 @@ def frame_blob(rgb_img):
         struct.pack_into("<H", out, 6 + i * 2, c)
     out[6 + 512: 6 + 512 + len(indices)] = indices
     return bytes(out)
+
+
+def frame_blob(rgb_img):
+    """Any RGB image -> letterboxed 240x240 device pal8 blob."""
+    return frame_blob_from_240(letterbox_240(rgb_img))
 
 
 # ---- decoders --------------------------------------------------------------
@@ -108,29 +106,23 @@ def decode_image_or_gif(data, _longest):
     return frames, fps
 
 
-def decode_video(data, suffix, _longest):
-    """Use ffmpeg to extract frames (capped), then build frame blobs."""
-    if not FFMPEG:
-        raise RuntimeError("video needs ffmpeg (brew install ffmpeg)")
-
-    with tempfile.TemporaryDirectory() as td:
-        inp = os.path.join(td, "in" + suffix)
-        with open(inp, "wb") as f:
-            f.write(data)
-        out = os.path.join(td, "f%04d.png")
-        subprocess.run(
-            [FFMPEG, "-i", inp, "-vf", "fps=10", "-frames:v", str(MAX_FRAMES),
-             "-y", out],
-            check=True, capture_output=True,
-        )
-        frames = []
-        for name in sorted(os.listdir(td)):
-            if name.endswith(".png"):
-                with Image.open(os.path.join(td, name)) as im:
-                    frames.append(frame_blob(im.convert("RGB")))
-        if not frames:
-            raise RuntimeError("ffmpeg produced no frames")
-        return frames, 10
+def quantize_rgb_frames(body, count, w, h):
+    """Quantize pre-decoded RGB frames (sent by the browser for video) into
+    device frame blobs. The browser decodes video with its built-in codecs
+    (no ffmpeg) and draws each frame letterboxed onto a w x h RGB canvas;
+    here we just quantize. `body` = count * w*h*3 bytes."""
+    stride = w * h * 3
+    if len(body) < count * stride:
+        raise RuntimeError("frame payload too short")
+    frames = []
+    for i in range(count):
+        img = Image.frombytes("RGB", (w, h), body[i * stride:(i + 1) * stride])
+        if (w, h) != (DISP, DISP):
+            img = letterbox_240(img)
+        frames.append(frame_blob_from_240(img))
+        if len(frames) >= MAX_FRAMES:
+            break
+    return frames
 
 
 # ---- binary package --------------------------------------------------------
@@ -170,8 +162,8 @@ class Handler(BaseHTTPRequestHandler):
             path = "/index.html"
         if path == "/caps":
             return self._send(200, json.dumps({
-                "ffmpeg": bool(FFMPEG), "maxFrames": MAX_FRAMES,
-                "frameBytes": FRAME_BYTES,
+                "maxFrames": MAX_FRAMES, "frameBytes": FRAME_BYTES,
+                "disp": DISP,
             }).encode(), "application/json")
 
         # Serve static files from this directory (the webapp).
@@ -194,30 +186,39 @@ class Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", "0"))
         data = self.rfile.read(length)
 
-        # Query params: ?max=<frame cap>&name=foo.gif
         from urllib.parse import urlparse, parse_qs
         q = parse_qs(urlparse(self.path).query)
+        mode = q.get("mode", ["file"])[0]
         cap = max(1, min(MAX_FRAMES, int(q.get("max", [MAX_FRAMES])[0])))
         name = q.get("name", ["upload"])[0].lower()
 
         try:
-            ext = os.path.splitext(name)[1]
-            if ext in (".mp4", ".mov", ".webm", ".avi", ".mkv", ".m4v"):
-                frames, fps = decode_video(data, ext, 0)
+            if mode == "frames":
+                # Video: the browser already decoded frames (with its built-in
+                # codecs -- no ffmpeg) and sent raw RGB. We just quantize. The
+                # browser sends count, fps, w, h and spaces frames across the
+                # clip so fps = count/duration (correct-speed playback).
+                count = int(q.get("count", ["0"])[0])
+                fps = max(1, min(30, int(q.get("fps", ["10"])[0])))
+                w = int(q.get("w", [str(DISP)])[0])
+                h = int(q.get("h", [str(DISP)])[0])
+                frames = quantize_rgb_frames(data, count, w, h)
             else:
                 frames, fps = decode_image_or_gif(data, 0)
         except Exception as e:  # noqa: BLE001
             msg = json.dumps({"error": str(e)}).encode()
             return self._send(400, msg, "application/json")
 
-        # Cap frame count (evenly decimate) to bound upload size/time.
+        # Cap frame count (evenly decimate); lower fps proportionally so the
+        # loop keeps the same wall-clock duration.
         if len(frames) > cap:
-            step = len(frames) / cap
-            frames = [frames[int(i * step)] for i in range(cap)]
+            n = len(frames)
+            frames = [frames[(i * n) // cap] for i in range(cap)]
+            fps = max(1, min(30, round(fps * cap / n)))
 
         pkg = pack(frames, fps)
-        print(f"[process] {name}: {len(frames)} frame(s) @ {fps}fps, "
-              f"{len(pkg)} bytes ({len(pkg)/1048576:.2f}MB)")
+        print(f"[process] {name} ({mode}): {len(frames)} frame(s) @ {fps}fps, "
+              f"{len(pkg)/1048576:.2f}MB")
         return self._send(200, pkg)
 
     def log_message(self, *args):
@@ -227,9 +228,8 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     os.chdir(HERE)
     srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
-    print(f"Pixie server on http://localhost:{PORT}  (ffmpeg: "
-          f"{'yes' if FFMPEG else 'no — images/GIF only'})")
-    print(f"Serving {HERE}")
+    print(f"Pixie server on http://localhost:{PORT}")
+    print(f"Serving {HERE} (Pillow only -- no ffmpeg; video decodes in browser)")
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

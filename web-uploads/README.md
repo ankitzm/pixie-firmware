@@ -25,12 +25,14 @@ smoothly after a one-time upload (vs. the old ~1–2fps live BLE streaming).
 
 ## Requirements
 
-- **Python 3 with Pillow + numpy.** On macOS the system one already has them:
-  `/usr/bin/python3`. No `pip install` needed.
-- **Chrome / Edge** for the page (Web Bluetooth). Android Chrome works.
-- **Video** (mp4/mov/webm…) additionally needs **ffmpeg** on PATH
-  (`brew install ffmpeg`). Photos and GIFs work without it.
+- **Python 3 with Pillow.** On macOS the system one already has it:
+  `/usr/bin/python3`. **No installs, no ffmpeg** — runs as-is on any machine.
+- **Chrome / Edge** for the page (Web Bluetooth + built-in video codecs).
 - Firmware with the **Stream** panel flashed; device sitting on the Stream screen.
+
+Video needs no server-side codec: the **browser** decodes video frames with its
+built-in codecs and sends them to the server, which only quantizes. So the
+server depends on Pillow alone and is fully portable.
 
 ## Run
 
@@ -60,14 +62,18 @@ frame RAM.
 ## How it performs
 
 - **Photos**: one frame; uploads in a second, shows instantly.
-- **GIF / video**: a one-time upload (~30–60 KB/s over BLE, so a 60-frame clip ≈
-  3.5MB ≈ 1–2 min — watch the % bar), then **smooth local playback at the clip's
+- **GIF / video**: a one-time upload (~30–60 KB/s over BLE — a 120-frame clip ≈
+  7MB ≈ 2–4 min, watch the % bar), then **smooth local playback at the clip's
   fps**. The phone can disconnect after upload.
-- **Max frames**: caps how many frames are uploaded (the server evenly decimates
-  longer clips). Fewer frames = faster upload, choppier motion.
+- **Video length**: frames are full 240×240 (~58KB) and flash holds **143 max**,
+  so length trades off against smoothness: ~10s → ~14fps, ~20s → ~7fps,
+  ~30s → ~5fps, ~40s → ~3.5fps. The browser samples frames evenly across the
+  clip and sets fps = frames ÷ duration, so playback runs at correct speed.
+- **Max frames**: caps upload size (the server evenly decimates and lowers fps to
+  keep the same duration). Fewer frames = faster upload, choppier motion.
 - **Compatibility**: any still Pillow reads (JPEG/PNG/WebP/BMP/TIFF/…), animated
-  GIF, and — with ffmpeg — common video. Non-square media keeps its aspect ratio,
-  letterboxed on a clean dark background.
+  GIF, and any video the browser can play (MP4/MOV/WebM…). Non-square media keeps
+  its aspect ratio, letterboxed on a clean dark background.
 
 ## Wire format + protocol
 

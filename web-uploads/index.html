@@ -60,9 +60,9 @@
       <div class="row">
         <label class="stat">Max frames:
           <select id="res">
-            <option value="30">30 — fast upload</option>
-            <option value="60" selected>60 — balanced</option>
-            <option value="120">120 — longest</option>
+            <option value="60">60 — fast upload</option>
+            <option value="120" selected>120 — balanced</option>
+            <option value="143">143 — max length/smooth</option>
           </select>
         </label>
       </div>
@@ -151,15 +151,65 @@ drop.ondrop = (e) => { e.preventDefault(); drop.classList.remove('over');
 $('file').onchange = (e) => { if (e.target.files[0]) loadFile(e.target.files[0]); };
 $('res').onchange = () => { if (lastFile) loadFile(lastFile); };
 
+// Decode a video in the BROWSER (built-in codecs, no ffmpeg). Sample `count`
+// frames evenly across the clip, letterbox each to 240x240, return raw RGB.
+// fps is set so count/duration == real time (correct-speed playback).
+async function extractVideoFrames(file, cap) {
+  const v = document.createElement('video');
+  v.src = URL.createObjectURL(file);
+  v.muted = true; v.playsInline = true; v.preload = 'auto';
+  await new Promise((res, rej) => {
+    v.onloadedmetadata = res; v.onerror = () => rej(new Error('cannot decode video'));
+  });
+  const dur = v.duration;
+  if (!isFinite(dur) || dur <= 0) throw new Error('bad video duration');
+  // Aim ~12fps, cap by the frame budget and the duration.
+  const count = Math.max(1, Math.min(cap, Math.round(dur * 12)));
+  const fps = Math.max(1, Math.min(30, Math.round(count / dur)));
+
+  const cv = document.createElement('canvas'); cv.width = DISP; cv.height = DISP;
+  const c = cv.getContext('2d', { willReadFrequently: true });
+  const body = new Uint8Array(count * DISP * DISP * 3);
+
+  for (let i = 0; i < count; i++) {
+    const t = (i + 0.5) * dur / count;
+    await new Promise((res) => { v.onseeked = res; v.currentTime = Math.min(t, dur - 0.001); });
+    // letterbox contain-fit on dark bg
+    c.fillStyle = '#101820'; c.fillRect(0, 0, DISP, DISP);
+    const s = Math.min(DISP / v.videoWidth, DISP / v.videoHeight);
+    const w = v.videoWidth * s, h = v.videoHeight * s;
+    c.drawImage(v, (DISP - w) / 2, (DISP - h) / 2, w, h);
+    const rgba = c.getImageData(0, 0, DISP, DISP).data;
+    const off = i * DISP * DISP * 3;
+    for (let p = 0, q = off; p < rgba.length; p += 4, q += 3) {
+      body[q] = rgba[p]; body[q + 1] = rgba[p + 1]; body[q + 2] = rgba[p + 2];
+    }
+    $('meta').textContent = `Decoding video ${i + 1}/${count}…`;
+  }
+  URL.revokeObjectURL(v.src);
+  return { body, count, fps, dur };
+}
+
 async function loadFile(file) {
   lastFile = file; pkg = null;
   const max = parseInt($('res').value, 10);
-  $('meta').textContent = `Processing ${file.name} on server…`;
+  $('meta').textContent = `Processing ${file.name}…`;
   updatePlayEnabled();
   try {
     const t0 = performance.now();
-    const resp = await fetch(`/process?max=${max}&name=${encodeURIComponent(file.name)}`,
-      { method: 'POST', body: file });
+    let resp;
+    if (file.type.startsWith('video/')) {
+      // Browser decodes video frames, server only quantizes (no ffmpeg).
+      const { body, count, fps } = await extractVideoFrames(file, max);
+      resp = await fetch(
+        `/process?mode=frames&count=${count}&fps=${fps}&w=${DISP}&h=${DISP}` +
+        `&name=${encodeURIComponent(file.name)}`,
+        { method: 'POST', body, headers: { 'Content-Type': 'application/octet-stream' } });
+    } else {
+      // Images + GIFs: server decodes fully with Pillow.
+      resp = await fetch(`/process?max=${max}&name=${encodeURIComponent(file.name)}`,
+        { method: 'POST', body: file });
+    }
     if (!resp.ok) {
       let msg = resp.statusText;
       try { msg = (await resp.json()).error || msg; } catch (_) {}
