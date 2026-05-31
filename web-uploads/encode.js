@@ -1,126 +1,133 @@
-// Frame encoding: RGBA (from a 240x240 canvas) -> pal8 for the Pixie.
+// Frame encoding: RGBA (from a canvas) -> pal8 for the Pixie.
 //
-// Output format matches the device's pal8 blob and the firmware panel:
-//   palette: Uint8Array(512)  -> 256 RGB565 entries, little-endian
-//   indices: Uint8Array(57600) -> one palette index per pixel, row-major
+// Output matches the device pal8 blob: a 256-entry RGB565 palette + 1 byte
+// per pixel. The panel-stream firmware nearest-neighbor upscales + letterboxes
+// whatever WxH we send to fill its 240x240 screen, so a smaller frame = fewer
+// bytes over BLE = smoother playback, at the cost of sharpness.
 //
-// The device frame buffer is [tag,w,h, palette(512), pixels(57600)]; the
-// panel writes tag/w/h itself and receives `palette` in strmBegin and
-// `indices` strips in strmRows.
+// Speed: we use a FIXED 256-color palette plus a precomputed 15-bit inverse
+// lookup table (32768 entries, built once). Every pixel is then a single LUT
+// read instead of a 256-entry nearest-color scan -- this is what stops the
+// browser freezing on upload.
 
-export const FRAME_W = 240;
+export const FRAME_W = 240;   // device screen
 export const FRAME_H = 240;
-export const PIXELS = FRAME_W * FRAME_H; // 57600
+
+// Longest-side budget for the streamed frame (<= 240). The frame is encoded
+// at the media's native aspect ratio scaled so its longest side == this, and
+// the DEVICE upscales + letterboxes to fill 240x240. Smaller = fewer bytes
+// over BLE = smoother playback. 160 is a good default; 128 is smoother/softer.
+let STREAM_MAX = 160;
+
+export function setStreamMax(n) {
+  STREAM_MAX = Math.max(16, Math.min(FRAME_W, n | 0));
+}
+export function getStreamMax() { return STREAM_MAX; }
+
+// Given source w x h, return the encode dims at native aspect, longest
+// side == STREAM_MAX (never upscaled beyond source or 240).
+export function fitDims(sw, sh) {
+  const longest = Math.max(sw, sh);
+  const cap = Math.min(STREAM_MAX, longest, FRAME_W);
+  const scale = cap / longest;
+  const w = Math.max(1, Math.round(sw * scale));
+  const h = Math.max(1, Math.round(sh * scale));
+  return { w: Math.min(w, FRAME_W), h: Math.min(h, FRAME_H) };
+}
 
 function rgbTo565(r, g, b) {
   return ((r & 0xf8) << 8) | ((g & 0xfc) << 3) | (b >> 3);
 }
 
-// Median-cut quantization to <=256 colors. Returns { palette565: Uint16Array,
-// lookup: function(r,g,b)->index }. Kept simple and fast enough for ~1-2 fps.
-function medianCut(pixels /* Uint8ClampedArray RGBA */, maxColors) {
-  // Collect unique-ish samples (subsample for speed on big frames)
-  const points = [];
-  for (let i = 0; i < pixels.length; i += 4) {
-    points.push([pixels[i], pixels[i + 1], pixels[i + 2]]);
-  }
+// ---- Fixed palette: a 6x7x6 = 252-color RGB cube + 4 grays ----------------
+// Spread levels evenly across each channel. More green steps than R/B because
+// the eye is most sensitive to green. 252 + 4 grays = 256 entries.
+const R_LEVELS = [0, 51, 102, 153, 204, 255];          // 6
+const G_LEVELS = [0, 42, 85, 128, 170, 212, 255];      // 7
+const B_LEVELS = [0, 51, 102, 153, 204, 255];          // 6
+const EXTRA_GRAYS = [32, 96, 160, 224];                // fill to 256
 
-  function box(pts) {
-    const min = [255, 255, 255], max = [0, 0, 0];
-    for (const p of pts) {
-      for (let c = 0; c < 3; c++) {
-        if (p[c] < min[c]) { min[c] = p[c]; }
-        if (p[c] > max[c]) { max[c] = p[c]; }
+const palette565 = new Uint16Array(256);   // RGB565, for the wire
+const paletteRGB = new Uint8Array(256 * 3); // RGB888, for building the LUT
+(function buildPalette() {
+  let i = 0;
+  for (const r of R_LEVELS) {
+    for (const g of G_LEVELS) {
+      for (const b of B_LEVELS) {
+        paletteRGB[i * 3] = r;
+        paletteRGB[i * 3 + 1] = g;
+        paletteRGB[i * 3 + 2] = b;
+        palette565[i] = rgbTo565(r, g, b);
+        i++;
       }
     }
-    return { pts, min, max };
   }
-
-  let boxes = [box(points)];
-  while (boxes.length < maxColors) {
-    // Split the box with the largest channel range
-    let bi = -1, bestRange = -1, bestAxis = 0;
-    for (let i = 0; i < boxes.length; i++) {
-      const b = boxes[i];
-      if (b.pts.length < 2) { continue; }
-      for (let c = 0; c < 3; c++) {
-        const range = b.max[c] - b.min[c];
-        if (range > bestRange) { bestRange = range; bi = i; bestAxis = c; }
-      }
-    }
-    if (bi < 0) { break; }
-
-    const b = boxes[bi];
-    b.pts.sort((p, q) => p[bestAxis] - q[bestAxis]);
-    const mid = b.pts.length >> 1;
-    const left = box(b.pts.slice(0, mid));
-    const right = box(b.pts.slice(mid));
-    boxes.splice(bi, 1, left, right);
+  for (const v of EXTRA_GRAYS) {
+    paletteRGB[i * 3] = v; paletteRGB[i * 3 + 1] = v; paletteRGB[i * 3 + 2] = v;
+    palette565[i] = rgbTo565(v, v, v);
+    i++;
   }
+})();
 
-  // Average color per box = palette entry
-  const palette565 = new Uint16Array(256);
-  const paletteRGB = [];
-  for (let i = 0; i < boxes.length; i++) {
-    const pts = boxes[i].pts;
-    let r = 0, g = 0, bl = 0;
-    for (const p of pts) { r += p[0]; g += p[1]; bl += p[2]; }
-    const n = Math.max(1, pts.length);
-    r = Math.round(r / n); g = Math.round(g / n); bl = Math.round(bl / n);
-    paletteRGB.push([r, g, bl]);
-    palette565[i] = rgbTo565(r, g, bl);
-  }
-  // Fill any unused slots with the last color
-  for (let i = boxes.length; i < 256; i++) {
-    palette565[i] = palette565[boxes.length - 1] || 0;
-    paletteRGB.push(paletteRGB[boxes.length - 1] || [0, 0, 0]);
-  }
-
-  // Nearest-color lookup (linear scan over <=256 entries)
-  const lookup = (r, g, b) => {
-    let best = 0, bestDist = Infinity;
-    for (let i = 0; i < paletteRGB.length; i++) {
-      const p = paletteRGB[i];
-      const dr = r - p[0], dg = g - p[1], db = b - p[2];
+// ---- 15-bit inverse LUT: (r5,g5,b5) -> nearest palette index --------------
+// Built once at module load (~32768 * 256 distance checks, tens of ms).
+const INV_LUT = new Uint8Array(32768);
+(function buildInverseLut() {
+  for (let key = 0; key < 32768; key++) {
+    // expand 5-bit channel to 8-bit (center of the bucket)
+    const r = ((key >> 10) & 0x1f) * 255 / 31;
+    const g = ((key >> 5) & 0x1f) * 255 / 31;
+    const b = (key & 0x1f) * 255 / 31;
+    let best = 0, bestD = Infinity;
+    for (let p = 0; p < 256; p++) {
+      const dr = r - paletteRGB[p * 3];
+      const dg = g - paletteRGB[p * 3 + 1];
+      const db = b - paletteRGB[p * 3 + 2];
       const d = dr * dr + dg * dg + db * db;
-      if (d < bestDist) { bestDist = d; best = i; }
+      if (d < bestD) { bestD = d; best = p; }
     }
-    return best;
-  };
+    INV_LUT[key] = best;
+  }
+})();
 
-  return { palette565, lookup };
+// The fixed palette as little-endian RGB565 bytes (same every frame).
+const PALETTE_BYTES = new Uint8Array(512);
+for (let i = 0; i < 256; i++) {
+  PALETTE_BYTES[i * 2] = palette565[i] & 0xff;
+  PALETTE_BYTES[i * 2 + 1] = (palette565[i] >> 8) & 0xff;
 }
 
-// Encode a 240x240 RGBA buffer to { palette: Uint8Array(512),
-// indices: Uint8Array(57600) }.
-export function encodeFrame(rgba) {
-  const { palette565, lookup } = medianCut(rgba, 256);
+export function getPaletteBytes() { return PALETTE_BYTES; }
 
-  // Palette as little-endian RGB565 bytes
-  const palette = new Uint8Array(512);
-  for (let i = 0; i < 256; i++) {
-    palette[i * 2] = palette565[i] & 0xff;
-    palette[i * 2 + 1] = (palette565[i] >> 8) & 0xff;
+// Encode an RGBA buffer (w*h) to a Uint8Array of indices.
+// One LUT read per pixel -- no per-frame analysis, no nearest-color scan.
+export function encodeIndices(rgba) {
+  const n = rgba.length >> 2;
+  const indices = new Uint8Array(n);
+  for (let i = 0, p = 0; p < n; i += 4, p++) {
+    const key = ((rgba[i] >> 3) << 10) | ((rgba[i + 1] >> 3) << 5) |
+      (rgba[i + 2] >> 3);
+    indices[p] = INV_LUT[key];
   }
-
-  // Indices
-  const indices = new Uint8Array(PIXELS);
-  for (let i = 0, p = 0; i < rgba.length; i += 4, p++) {
-    indices[p] = lookup(rgba[i], rgba[i + 1], rgba[i + 2]);
-  }
-
-  return { palette, indices };
+  return indices;
 }
 
-// Draw an image/video frame source onto a 240x240 canvas (cover-fit) and
-// return its RGBA buffer.
-export function drawToFrame(ctx, source, sw, sh) {
-  // cover-fit: scale so the smaller dimension fills, center-crop
-  const scale = Math.max(FRAME_W / sw, FRAME_H / sh);
-  const dw = sw * scale, dh = sh * scale;
-  const dx = (FRAME_W - dw) / 2, dy = (FRAME_H - dh) / 2;
-  ctx.fillStyle = '#000';
-  ctx.fillRect(0, 0, FRAME_W, FRAME_H);
-  ctx.drawImage(source, dx, dy, dw, dh);
-  return ctx.getImageData(0, 0, FRAME_W, FRAME_H).data;
+// Draw a source (image/video frame) onto a canvas sized to the media's native
+// aspect (longest side == STREAM_MAX), filling it edge-to-edge (no padding --
+// the DEVICE adds letterbox bars). Returns { rgba, w, h }.
+//
+// The caller passes a canvas + ctx; this resizes the canvas to the fit dims.
+export function drawToFit(canvas, ctx, source, sw, sh) {
+  const { w, h } = fitDims(sw, sh);
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w; canvas.height = h;
+  }
+  ctx.imageSmoothingEnabled = true;
+  ctx.drawImage(source, 0, 0, w, h);
+  return { rgba: ctx.getImageData(0, 0, w, h).data, w, h };
+}
+
+// Encode an RGBA buffer (w*h) to { palette, indices, w, h }.
+export function encodeFrame(rgba, w, h) {
+  return { palette: PALETTE_BYTES, indices: encodeIndices(rgba), w, h };
 }

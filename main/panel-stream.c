@@ -19,100 +19,111 @@
 //   offset 2   : uint16 width     (240)
 //   offset 4   : uint16 height    (240)
 //   offset 6   : uint16 palette[256]   (RGB565, little-endian; 512 bytes)
-//   offset 518 : uint8  pixels[width*height]  (240*240 = 57600 bytes)
+//   offset 518 : uint8  pixels[240*240]  (57600 bytes)
 //
-// Total = 6 + 512 + 57600 = 58118 bytes. Row y begins at byte 518 + y*240.
+// The display blob is always 240x240. The browser streams frames at the
+// media's native (often smaller, non-square) resolution; the device
+// nearest-neighbor upscales each frame to fit inside 240x240 with the
+// correct aspect ratio (letterbox bars filled with the background color).
+// Smaller stream resolution => fewer bytes over BLE => smoother playback.
 
-#define FRAME_W            (240)
-#define FRAME_H            (240)
+#define DISP_W             (240)
+#define DISP_H             (240)
 #define PAL8_TAG           (0x0138)
 
 #define HEADER_BYTES       (6)
 #define PALETTE_BYTES      (512)
 #define PIXELS_OFFSET      (HEADER_BYTES + PALETTE_BYTES)   // 518
-#define PIXELS_BYTES       (FRAME_W * FRAME_H)              // 57600
+#define PIXELS_BYTES       (DISP_W * DISP_H)                // 57600
 #define FRAME_BYTES        (PIXELS_OFFSET + PIXELS_BYTES)   // 58118
 
-// Largest single strip we will accept (in rows). The browser sends 48-row
-// strips (11520 bytes), comfortably under the 16KB FSP message cap.
-#define MAX_STRIP_ROWS     (60)
+// Background palette index (filled with the clean bg color in initBlob).
+#define BG_INDEX           (0)
+
+// Max content frame dimensions we accept (keeps strip sizes sane; the wire
+// strip is contentW bytes/row, well under the 16KB FSP message cap).
+#define MAX_CONTENT_DIM    (240)
+#define MAX_STRIP_ROWS     (120)
 
 
 typedef struct State {
     FfxScene scene;
     FfxNode image;
 
-    // Two full-frame buffers. `back` is the one currently being filled by
-    // incoming messages; the other is what the renderer is reading. When a
-    // frame completes, `pending` is set to `back` and the render handler
-    // swaps roles on its next pass.
-    uint8_t *bufA;
-    uint8_t *bufB;
-    uint8_t *back;
-    volatile uint8_t *pending;
+    // Single 240x240 display blob (no double-buffer: holding two 240x240
+    // pal8 frames is 116KB and won't fit beside NimBLE on this ~100KB heap).
+    // Strips are upscaled directly into this blob as they arrive (a brief
+    // top-to-bottom "wipe" per frame, invisible at the ~1-2fps BLE rate).
+    uint8_t *blob;
 
-    // The sequence number of the frame currently being assembled into `back`
+    // Current frame's content geometry + computed letterbox fit
     uint32_t curSeq;
+    int contentW, contentH;          // source frame size from strmBegin
+    int fitW, fitH, offX, offY;      // scaled dest rect inside 240x240
+    uint16_t rowsGot;                // content rows received this frame
 
-    // Count of rows received for the in-progress frame
-    uint16_t rowsGot;
-
-    // One-frame reuse guard. onShow hands a buffer to the renderer and flips
-    // `back` to the old front. But the IO task may still render that old front
-    // for up to one more frame (it snapshotted the pointer for the in-flight
-    // frame; the switch lands at its next sequence). So the new `back` is not
-    // safe to overwrite until the IO task has advanced at least once. We set
-    // this true on swap and clear it on the next onRender (same task as
-    // onShow/onBegin, so no locking needed); onBegin refuses with BUSY until
-    // it clears. With one-message-in-flight + a BLE RTT between frames this
-    // never actually trips, but it makes the guarantee explicit rather than
-    // timing-dependent.
-    bool awaitingRenderTick;
-
-    // True once at least the front buffer was allocated
     bool ready;
-
-    // True if only one buffer fit (write directly into the displayed buffer)
-    bool singleBuf;
-
-    // On-screen status label
     FfxNode status;
 } State;
 
 
-// Write a valid pal8 header (tag/w/h) and a neutral gray palette into a
-// freshly allocated buffer so the image node always references renderable
-// data, even before the first frame arrives.
-static void initBlobHeader(uint8_t *buf) {
-    uint16_t *h = (uint16_t*)buf;
-    h[0] = PAL8_TAG;
-    h[1] = FRAME_W;
-    h[2] = FRAME_H;
-
-    // Gray-ramp palette so an un-pushed frame is visibly "no signal" rather
-    // than garbage; index i -> a gray of intensity i.
-    uint16_t *pal = &h[3];
-    for (int i = 0; i < 256; i++) {
-        uint16_t r = (i >> 3) & 0x1f;
-        uint16_t g = (i >> 2) & 0x3f;
-        uint16_t b = (i >> 3) & 0x1f;
-        pal[i] = (r << 11) | (g << 5) | b;
+// Compute the letterbox fit: uniform scale of (w x h) to fit inside 240x240,
+// centered. Verified against host tests (square/landscape/portrait/degenerate).
+static void computeFit(State *state, int w, int h) {
+    // scale = min(240/w, 240/h); pick dest dims by rounding.
+    // Use integer math: compare 240*h vs 240*w to choose limiting axis.
+    int fitW, fitH;
+    if ((long)DISP_W * h <= (long)DISP_H * w) {
+        // width-limited
+        fitW = DISP_W;
+        fitH = (int)(((long)h * DISP_W + w / 2) / w);
+    } else {
+        // height-limited
+        fitH = DISP_H;
+        fitW = (int)(((long)w * DISP_H + h / 2) / h);
     }
+    if (fitW < 1) { fitW = 1; }
+    if (fitH < 1) { fitH = 1; }
+    if (fitW > DISP_W) { fitW = DISP_W; }
+    if (fitH > DISP_H) { fitH = DISP_H; }
+    state->fitW = fitW;
+    state->fitH = fitH;
+    state->offX = (DISP_W - fitW) / 2;
+    state->offY = (DISP_H - fitH) / 2;
+}
 
-    // Clear pixels to palette index 0 (black-ish)
-    memset(buf + PIXELS_OFFSET, 0, PIXELS_BYTES);
+// Write the pal8 header, palette, and clear the whole frame to the background.
+static void initBlob(uint8_t *buf) {
+    uint16_t *hdr = (uint16_t*)buf;
+    hdr[0] = PAL8_TAG;
+    hdr[1] = DISP_W;
+    hdr[2] = DISP_H;
+
+    // Default palette: index 0 = clean dark background; the rest gray-ish
+    // until the first real palette arrives. Browser overwrites all 256 on
+    // strmBegin.
+    uint16_t *pal = &hdr[3];
+    pal[BG_INDEX] = 0x10a2;  // a soft dark slate (RGB565 ~ #101820)
+    for (int i = 1; i < 256; i++) { pal[i] = 0x10a2; }
+
+    memset(buf + PIXELS_OFFSET, BG_INDEX, PIXELS_BYTES);
+}
+
+// Clear the whole display area to the background index (called per frame so
+// letterbox bars and any shrinking content area stay clean).
+static void clearToBackground(State *state) {
+    memset(state->blob + PIXELS_OFFSET, BG_INDEX, PIXELS_BYTES);
 }
 
 
 //////////////////////////
 // Reply helpers
+//
+// Replies use numbers (1/0) for booleans, NOT ffx_cbor_appendBoolean: the
+// firmware's CBOR reader leaves info.data == NULL for booleans, and
+// ffx_cbor_dump() (run on every reply in sendMessage) then trips
+// assert(info.data != NULL) and panics. Numbers walk fine.
 
-// NOTE: replies use numbers (1/0) for booleans, not ffx_cbor_appendBoolean.
-// The firmware's CBOR reader asserts on boolean values: getInfo() leaves
-// info.data == NULL for FfxCborTypeBoolean, and ffx_cbor_getValue() (called
-// by ffx_cbor_dump on every outgoing reply in sendMessage) then trips
-// `assert(info.data != NULL)` and panics. Numbers walk fine. The webapp
-// treats the field as truthy, so 1/0 is equivalent on the wire.
 static void replyOk1(uint32_t id, const char *k, uint32_t v) {
     uint8_t buf[64];
     FfxCborBuilder reply = ffx_cbor_build(buf, sizeof(buf));
@@ -131,11 +142,11 @@ static void replyCaps(State *state, uint32_t id) {
     ffx_cbor_appendString(&reply, "ok");
     ffx_cbor_appendNumber(&reply, 1);
     ffx_cbor_appendString(&reply, "w");
-    ffx_cbor_appendNumber(&reply, FRAME_W);
+    ffx_cbor_appendNumber(&reply, DISP_W);
     ffx_cbor_appendString(&reply, "h");
-    ffx_cbor_appendNumber(&reply, FRAME_H);
-    ffx_cbor_appendString(&reply, "fmt");
-    ffx_cbor_appendNumber(&reply, 0x38);
+    ffx_cbor_appendNumber(&reply, DISP_H);
+    ffx_cbor_appendString(&reply, "maxDim");
+    ffx_cbor_appendNumber(&reply, MAX_CONTENT_DIM);
     ffx_cbor_appendString(&reply, "maxRows");
     ffx_cbor_appendNumber(&reply, MAX_STRIP_ROWS);
     ffx_cbor_appendString(&reply, "ready");
@@ -147,40 +158,44 @@ static void replyCaps(State *state, uint32_t id) {
 //////////////////////////
 // Message dispatch
 
-// strmBegin { seq, pal:<512 bytes> }
+// strmBegin { seq, w, h, pal:<512 bytes> }
 static void onBegin(State *state, uint32_t id, FfxCborCursor params) {
-    FfxCborCursor cSeq = ffx_cbor_followKey(params, "seq");
-    FfxCborCursor cPal = ffx_cbor_followKey(params, "pal");
+    FfxValueResult seq = ffx_cbor_getValue(ffx_cbor_followKey(params, "seq"));
+    FfxValueResult w = ffx_cbor_getValue(ffx_cbor_followKey(params, "w"));
+    FfxValueResult h = ffx_cbor_getValue(ffx_cbor_followKey(params, "h"));
+    FfxDataResult pal = ffx_cbor_getData(ffx_cbor_followKey(params, "pal"));
 
-    FfxValueResult seq = ffx_cbor_getValue(cSeq);
-    FfxDataResult pal = ffx_cbor_getData(cPal);
-
-    if (seq.error || pal.error || pal.length != PALETTE_BYTES) {
+    if (seq.error || w.error || h.error || pal.error ||
+        pal.length != PALETTE_BYTES ||
+        w.value < 1 || w.value > MAX_CONTENT_DIM ||
+        h.value < 1 || h.value > MAX_CONTENT_DIM) {
         ffx_sendErrorReply(id, 84, "bad begin");
         return;
     }
 
-    // The previously published frame hasn't been picked up by the renderer
-    // yet; the back buffer may still be in flight. Ask the client to retry.
-    if (state->awaitingRenderTick) {
-        ffx_sendErrorReply(id, 0x91, "busy");
-        return;
-    }
+    // Install the new palette into the blob header.
+    memcpy(state->blob + HEADER_BYTES, pal.bytes, PALETTE_BYTES);
 
-    // Start a fresh frame in the back buffer
-    uint16_t *h = (uint16_t*)state->back;
-    h[0] = PAL8_TAG;
-    h[1] = FRAME_W;
-    h[2] = FRAME_H;
-    memcpy(state->back + HEADER_BYTES, pal.bytes, PALETTE_BYTES);
+    int newW = (int)w.value, newH = (int)h.value;
+    bool geometryChanged = (newW != state->contentW || newH != state->contentH);
 
     state->curSeq = (uint32_t)seq.value;
+    state->contentW = newW;
+    state->contentH = newH;
     state->rowsGot = 0;
+    computeFit(state, newW, newH);
+
+    // Only clear when the fit geometry changes (first frame, or aspect/size
+    // change). Otherwise the content area fully overwrites itself each frame
+    // and the letterbox bars are already clean -- so we avoid flashing the
+    // whole screen to background on every frame.
+    if (geometryChanged) { clearToBackground(state); }
 
     replyOk1(id, "seq", state->curSeq);
 }
 
-// strmRows { seq, y, h, data:<h*240 bytes> }
+// strmRows { seq, y, h, data:<h*contentW bytes> }
+// Upscale this content strip's rows directly into the display blob.
 static void onRows(State *state, uint32_t id, FfxCborCursor params) {
     FfxValueResult seq = ffx_cbor_getValue(ffx_cbor_followKey(params, "seq"));
     FfxValueResult y = ffx_cbor_getValue(ffx_cbor_followKey(params, "y"));
@@ -192,62 +207,64 @@ static void onRows(State *state, uint32_t id, FfxCborCursor params) {
         return;
     }
 
-    // Stale strip from a previous frame, or mismatched dimensions
+    int cW = state->contentW, cH = state->contentH;
+
     if ((uint32_t)seq.value != state->curSeq ||
         h.value == 0 || h.value > MAX_STRIP_ROWS ||
-        y.value + h.value > FRAME_H ||
-        data.length != h.value * FRAME_W) {
+        (int)(y.value + h.value) > cH ||
+        data.length != h.value * (size_t)cW) {
         ffx_sendErrorReply(id, 85, "reject rows");
         return;
     }
 
-    // Copy the strip into its final position in the back buffer
-    memcpy(state->back + PIXELS_OFFSET + (y.value * FRAME_W),
-      data.bytes, data.length);
-    state->rowsGot += (uint16_t)h.value;
+    const uint8_t *src = data.bytes;          // h.value rows of cW bytes
+    int srcY0 = (int)y.value;
+    int srcRows = (int)h.value;
 
+    // Destination rows that map to this content-row range. A dest row dy
+    // (0..fitH-1) samples content row sy = dy*cH/fitH. We render every dest
+    // row whose sy falls within [srcY0, srcY0+srcRows).
+    int fitW = state->fitW, fitH = state->fitH;
+    int oX = state->offX, oY = state->offY;
+    uint8_t *blobPx = state->blob + PIXELS_OFFSET;
+
+    for (int dy = 0; dy < fitH; dy++) {
+        int sy = (int)((long)dy * cH / fitH);
+        if (sy < srcY0 || sy >= srcY0 + srcRows) { continue; }
+        const uint8_t *srow = &src[(sy - srcY0) * cW];
+        uint8_t *drow = &blobPx[(oY + dy) * DISP_W + oX];
+        for (int dx = 0; dx < fitW; dx++) {
+            int sx = (int)((long)dx * cW / fitW);
+            if (sx >= cW) { sx = cW - 1; }
+            drow[dx] = srow[sx];
+        }
+    }
+
+    state->rowsGot += srcRows;
     replyOk1(id, "y", (uint32_t)y.value);
 }
 
-// strmShow { seq } -> publish the completed back buffer for display
+// strmShow { seq } -> the frame is already painted into the blob (per-strip),
+// so just acknowledge. The renderer is already showing the blob live.
 static void onShow(State *state, uint32_t id, FfxCborCursor params) {
     FfxValueResult seq = ffx_cbor_getValue(ffx_cbor_followKey(params, "seq"));
 
     if (seq.error || (uint32_t)seq.value != state->curSeq ||
-        state->rowsGot < FRAME_H) {
+        state->rowsGot < state->contentH) {
         ffx_sendErrorReply(id, 85, "incomplete");
         return;
     }
 
-    // Single-buffer mode: we wrote strips straight into the displayed buffer;
-    // it's already on screen. Nothing to swap. (The status label is hidden on
-    // the first show.) No reuse guard needed: next frame overwrites in place.
-    if (state->singleBuf) {
-        if (state->status) {
-            ffx_sceneNode_setHidden(state->status, true);
-            state->status = NULL;
-        }
-        replyOk1(id, "seq", (uint32_t)seq.value);
-        return;
+    if (state->status) {
+        ffx_sceneNode_setHidden(state->status, true);
+        state->status = NULL;
     }
-
-    // Double-buffer: publish the freshly filled buffer for the render task to
-    // show, and immediately flip `back` to the other buffer so the next
-    // strmBegin (which can't arrive until we reply, since the protocol is
-    // one-message-in-flight) fills the buffer we're NOT about to display. The
-    // flip happens here on the message task; the render task only reads/clears
-    // `pending`. This keeps the message task off the buffer the display reads.
-    uint8_t *shown = state->back;
-    state->back = (shown == state->bufA) ? state->bufB : state->bufA;
-    state->pending = shown;
-    state->awaitingRenderTick = true;
 
     replyOk1(id, "seq", (uint32_t)seq.value);
 }
 
 static void onMessage(FfxEvent event, FfxEventProps props, void *_state) {
     State *state = _state;
-
     uint32_t id = props.message.id;
     const char *method = props.message.method;
     FfxCborCursor params = *props.message.params;
@@ -272,37 +289,7 @@ static void onMessage(FfxEvent event, FfxEventProps props, void *_state) {
 
 
 //////////////////////////
-// Render + input
-
-static void onRender(FfxEvent event, FfxEventProps props, void *_state) {
-    State *state = _state;
-
-    // A completed frame is waiting; point the image node at it. The renderer
-    // snapshots the image pointer once per pass (sequenceFunc in node-image.c),
-    // so updating it here between passes is tear-free. The message task already
-    // flipped `back` away from this buffer in onShow, so it is safe to display.
-    uint8_t *pending = (uint8_t*)state->pending;
-    if (pending) {
-        // This tick re-points the image at the new front. The IO task may
-        // still render the OLD front (now `back`) for up to one more of its
-        // frames, so we must NOT clear the guard yet.
-        ffx_sceneImage_setData(state->image, (const uint16_t*)pending,
-          FRAME_BYTES);
-        state->pending = NULL;
-
-        // First frame has arrived; hide the "waiting" status label so it
-        // doesn't overlay the stream.
-        if (state->status) {
-            ffx_sceneNode_setHidden(state->status, true);
-            state->status = NULL;
-        }
-    } else if (state->awaitingRenderTick) {
-        // A later tick with nothing pending: at least one full render pass has
-        // happened since the swap, so the IO task has advanced past the old
-        // front. The new back buffer is now safe to overwrite.
-        state->awaitingRenderTick = false;
-    }
-}
+// Input
 
 static void onKeys(FfxEvent event, FfxEventProps props, void *_state) {
     if (props.keys.down & FfxKeyCancel) {
@@ -317,39 +304,22 @@ static void onKeys(FfxEvent event, FfxEventProps props, void *_state) {
 static int initFunc(FfxScene scene, FfxNode node, void *_state, void *arg) {
     State *state = _state;
     state->scene = scene;
-    state->pending = NULL;
 
-    // Try to allocate two full-frame buffers (tear-free double-buffer). The
-    // heap is shared with NimBLE on this ~400KB-SRAM part, so two contiguous
-    // 58KB blocks often won't fit. Fall back to a single buffer: the message
-    // task writes strips directly into the displayed buffer. At 1-2fps over
-    // BLE any mid-frame tear is invisible.
+    // One 240x240 display blob. ~58KB; must coexist with NimBLE on the
+    // ~100KB heap, so we never allocate a second.
     size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
-    size_t freeAll = heap_caps_get_free_size(MALLOC_CAP_8BIT);
     printf("[stream] heap: largestBlock=%u free=%u need=%u\n",
-      (unsigned)largest, (unsigned)freeAll, (unsigned)FRAME_BYTES);
+      (unsigned)largest, (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),
+      (unsigned)FRAME_BYTES);
 
     if (largest >= FRAME_BYTES) {
-        state->bufA = heap_caps_malloc(FRAME_BYTES, MALLOC_CAP_8BIT);
+        state->blob = heap_caps_malloc(FRAME_BYTES, MALLOC_CAP_8BIT);
     }
-    if (state->bufA && largest >= 2 * FRAME_BYTES) {
-        state->bufB = heap_caps_malloc(FRAME_BYTES, MALLOC_CAP_8BIT);
-    }
-
-    state->ready = (state->bufA != NULL);
-    state->singleBuf = (state->bufB == NULL);
+    state->ready = (state->blob != NULL);
 
     if (state->ready) {
-        initBlobHeader(state->bufA);
-        // Single-buffer: back == front == bufA. Double-buffer: back = bufB.
-        if (state->bufB) {
-            initBlobHeader(state->bufB);
-            state->back = state->bufB;
-        } else {
-            state->back = state->bufA;
-        }
-
-        state->image = ffx_scene_createImage(scene, (const uint16_t*)state->bufA,
+        initBlob(state->blob);
+        state->image = ffx_scene_createImage(scene, (const uint16_t*)state->blob,
           FRAME_BYTES);
         ffx_sceneGroup_appendChild(node, state->image);
     }
@@ -363,7 +333,6 @@ static int initFunc(FfxScene scene, FfxNode node, void *_state, void *arg) {
     ffx_sceneLabel_setOutlineColor(label, ffx_color_rgb(0, 0, 0));
 
     ffx_onEvent(FfxEventMessage, onMessage, state);
-    ffx_onEvent(FfxEventRenderScene, onRender, state);
     ffx_onEvent(FfxEventKeys, onKeys, state);
 
     return 0;

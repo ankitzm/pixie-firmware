@@ -1,14 +1,12 @@
 // Orchestrates pushing frames to the device over FSP.
 //
-// Per frame:  strmBegin(seq, palette) -> strmRows x N -> strmShow(seq)
-// Each call awaits the device reply before the next (one message in flight).
-// The device sets the pace: we only send the next frame once strmShow resolves,
-// so a slow BLE link naturally throttles us (back-pressure).
+// Per frame:  strmBegin(seq, w, h, palette) -> strmRows x N -> strmShow(seq)
+// Frames are at the media's native aspect (longest side <= STREAM_MAX); the
+// device upscales + letterboxes to 240x240. Each call awaits the device reply
+// before the next (one message in flight). The device sets the pace.
 
-import { FRAME_W, FRAME_H } from './encode.js';
-
-const STRIP_ROWS = 48;                  // 48*240 = 11520 bytes < 16KB cap
-const STRIPS = FRAME_H / STRIP_ROWS;    // 5
+// Keep each strip's data (h * w bytes) well under the 16KB FSP message cap.
+const MAX_STRIP_BYTES = 11000;
 
 export class Streamer {
   constructor(conn) {
@@ -23,15 +21,15 @@ export class Streamer {
     return this.caps;
   }
 
-  // Push a single { palette: Uint8Array(512), indices: Uint8Array(57600) }.
+  // Push one frame: { palette:Uint8Array(512), indices:Uint8Array(w*h), w, h }
   async pushFrame(frame) {
+    const { w, h, palette, indices } = frame;
     const seq = (this.seq = (this.seq + 1) & 0x7fffffff);
 
-    // strmBegin can return BUSY if the device hasn't shown the previous frame
-    // yet; retry a few times with a short wait.
+    // begin (retry on BUSY)
     for (let attempt = 0; ; attempt++) {
       try {
-        await this.conn.call('strmBegin', { seq, pal: frame.palette });
+        await this.conn.call('strmBegin', { seq, w, h, pal: palette });
         break;
       } catch (err) {
         if (err.code === 0x91 && attempt < 20) {
@@ -42,19 +40,17 @@ export class Streamer {
       }
     }
 
-    for (let s = 0; s < STRIPS; s++) {
-      const y = s * STRIP_ROWS;
-      const data = frame.indices.subarray(y * FRAME_W,
-        (y + STRIP_ROWS) * FRAME_W);
-      await this.conn.call('strmRows', {
-        seq, y, h: STRIP_ROWS, data: new Uint8Array(data),
-      });
+    // rows: as many content rows as fit under the strip cap
+    const rowsPerStrip = Math.max(1, Math.floor(MAX_STRIP_BYTES / w));
+    for (let y = 0; y < h; y += rowsPerStrip) {
+      const sh = Math.min(rowsPerStrip, h - y);
+      const data = indices.subarray(y * w, (y + sh) * w);
+      await this.conn.call('strmRows', { seq, y, h: sh, data: new Uint8Array(data) });
     }
 
     await this.conn.call('strmShow', { seq });
   }
 
-  // Loop frames (an array of encoded frames) until stop() is called.
   async loop(frames, { fps = 30, onTick } = {}) {
     this.running = true;
     const minInterval = 1000 / fps;

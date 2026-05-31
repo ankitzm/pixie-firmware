@@ -57,6 +57,16 @@
         <button id="play" disabled>Stream &amp; loop</button>
         <button id="stop" class="secondary" disabled>Stop</button>
       </div>
+      <div class="row">
+        <label class="stat">Quality:
+          <select id="res">
+            <option value="128">128 — smoothest</option>
+            <option value="160" selected>160 — balanced</option>
+            <option value="200">200 — sharper</option>
+            <option value="240">240 — sharpest, slowest</option>
+          </select>
+        </label>
+      </div>
       <div class="stat" id="meta">No media loaded.</div>
       <div class="stat" id="fps"></div>
     </div>
@@ -67,7 +77,8 @@
 <script type="module">
 import { FspConnection } from './ble.js';
 import { Streamer } from './stream.js';
-import { encodeFrame, drawToFrame, FRAME_W, FRAME_H } from './encode.js';
+import { encodeFrame, drawToFit, setStreamMax, getStreamMax, FRAME_W, FRAME_H }
+  from './encode.js';
 
 const $ = (id) => document.getElementById(id);
 const logEl = $('log');
@@ -80,10 +91,15 @@ const conn = new FspConnection();
 conn.onLog = (t) => log('[dev] ' + t.trim());
 let streamer = null;
 
+// Preview canvas (shows the 240x240 letterboxed result the device displays).
 const canvas = $('preview');
 const ctx = canvas.getContext('2d', { willReadFrequently: true });
 
-let frames = [];   // encoded { palette, indices }
+// Off-screen work canvas, resized per-frame to the encode (fit) dimensions.
+const work = document.createElement('canvas');
+const wctx = work.getContext('2d', { willReadFrequently: true });
+
+let frames = [];   // encoded { palette, indices, w, h }
 let isVideo = false;
 let videoEl = null;
 
@@ -165,8 +181,17 @@ drop.ondrop = (e) => {
 };
 $('file').onchange = (e) => { if (e.target.files[0]) { loadFile(e.target.files[0]); } };
 
+let lastFile = null;
+$('res').onchange = () => {
+  setStreamMax(parseInt($('res').value, 10));
+  // Re-decode the current GIF at the new resolution (video re-fits live).
+  if (lastFile && lastFile.type === 'image/gif') { loadFile(lastFile); }
+};
+
 async function loadFile(file) {
   stopPlayback();
+  lastFile = file;
+  setStreamMax(parseInt($('res').value, 10));
   frames = []; isVideo = false; videoEl = null;
   $('meta').textContent = 'Decoding ' + file.name + '…';
 
@@ -187,27 +212,31 @@ async function loadGif(file) {
   const gif = parseGIF(buf);
   const raw = decompressFrames(gif, true);
 
-  // gifuct gives patch frames; composite onto a full canvas progressively.
-  const work = document.createElement('canvas');
-  work.width = gif.lsd.width; work.height = gif.lsd.height;
-  const wctx = work.getContext('2d');
-  const full = wctx.createImageData(work.width, work.height);
+  // Composite gifuct patch-frames onto a full-size canvas progressively.
+  const comp = document.createElement('canvas');
+  comp.width = gif.lsd.width; comp.height = gif.lsd.height;
+  const cctx = comp.getContext('2d', { willReadFrequently: true });
 
+  const t0 = performance.now();
   let count = 0;
   for (const f of raw) {
     const patch = new ImageData(new Uint8ClampedArray(f.patch),
       f.dims.width, f.dims.height);
-    // draw patch at its offset onto the working canvas
-    wctx.putImageData(patch, f.dims.left, f.dims.top);
-    // snapshot the composited frame, cover-fit to 240x240, encode
-    const rgba = drawToFrame(ctx, work, work.width, work.height);
-    frames.push(encodeFrame(rgba));
+    cctx.putImageData(patch, f.dims.left, f.dims.top);
+    // Scale to fit dims (native aspect, longest side = stream max), encode.
+    const { rgba, w, h } = drawToFit(work, wctx, comp, comp.width, comp.height);
+    frames.push(encodeFrame(rgba, w, h));
     count++;
-    $('meta').textContent = `GIF: encoding frame ${count}/${raw.length}…`;
+    if (count % 5 === 0) {
+      $('meta').textContent = `GIF: encoding ${count}/${raw.length}…`;
+      await new Promise((r) => setTimeout(r, 0)); // yield so UI stays responsive
+    }
   }
-  // show first frame in preview
   if (frames.length) { previewFrames(); }
-  $('meta').textContent = `GIF: ${frames.length} frames, ${work.width}×${work.height} source`;
+  const ms = (performance.now() - t0).toFixed(0);
+  const fd = frames[0];
+  $('meta').textContent =
+    `GIF: ${frames.length} frames, ${comp.width}×${comp.height} → ${fd.w}×${fd.h} (${ms}ms)`;
 }
 
 async function loadVideo(file) {
@@ -219,28 +248,41 @@ async function loadVideo(file) {
   videoEl.pause();
   $('meta').textContent =
     `Video: ${videoEl.videoWidth}×${videoEl.videoHeight}, live-encode per frame`;
-  // preview current frame
-  const rgba = drawToFrame(ctx, videoEl, videoEl.videoWidth || FRAME_W,
-    videoEl.videoHeight || FRAME_H);
-  void rgba;
 }
 
-// Render the first encoded frame to the preview canvas (decode 565 -> RGBA).
-function previewFrames() {
-  const f = frames[0];
+// Render an encoded frame (pal8 w x h) into the 240x240 preview canvas,
+// letterboxed exactly like the device does, so the preview matches the screen.
+function previewFrame(f) {
+  const bg = { r: 0x10, g: 0x18, b: 0x20 };
   const img = ctx.createImageData(FRAME_W, FRAME_H);
-  for (let i = 0; i < f.indices.length; i++) {
-    const idx = f.indices[i];
-    const lo = f.palette[idx * 2], hi = f.palette[idx * 2 + 1];
-    const c = (hi << 8) | lo;
-    const r = (c >> 11) & 0x1f, g = (c >> 5) & 0x3f, b = c & 0x1f;
-    img.data[i * 4]     = (r << 3) | (r >> 2);
-    img.data[i * 4 + 1] = (g << 2) | (g >> 4);
-    img.data[i * 4 + 2] = (b << 3) | (b >> 2);
-    img.data[i * 4 + 3] = 255;
+  // fill background
+  for (let i = 0; i < FRAME_W * FRAME_H; i++) {
+    img.data[i * 4] = bg.r; img.data[i * 4 + 1] = bg.g;
+    img.data[i * 4 + 2] = bg.b; img.data[i * 4 + 3] = 255;
+  }
+  // letterbox fit (same math as device)
+  let fitW, fitH;
+  if (FRAME_W * f.h <= FRAME_H * f.w) { fitW = FRAME_W; fitH = Math.round(f.h * FRAME_W / f.w); }
+  else { fitH = FRAME_H; fitW = Math.round(f.w * FRAME_H / f.h); }
+  const oX = (FRAME_W - fitW) >> 1, oY = (FRAME_H - fitH) >> 1;
+  for (let dy = 0; dy < fitH; dy++) {
+    const sy = Math.min(f.h - 1, (dy * f.h / fitH) | 0);
+    for (let dx = 0; dx < fitW; dx++) {
+      const sx = Math.min(f.w - 1, (dx * f.w / fitW) | 0);
+      const idx = f.indices[sy * f.w + sx];
+      const c = (f.palette[idx * 2 + 1] << 8) | f.palette[idx * 2];
+      const r = (c >> 11) & 0x1f, g = (c >> 5) & 0x3f, b = c & 0x1f;
+      const o = ((oY + dy) * FRAME_W + oX + dx) * 4;
+      img.data[o] = (r << 3) | (r >> 2);
+      img.data[o + 1] = (g << 2) | (g >> 4);
+      img.data[o + 2] = (b << 3) | (b >> 2);
+      img.data[o + 3] = 255;
+    }
   }
   ctx.putImageData(img, 0, 0);
 }
+
+function previewFrames() { if (frames.length) { previewFrame(frames[0]); } }
 
 // ---- playback ----------------------------------------------------------
 
@@ -280,8 +322,10 @@ async function streamVideo() {
   let n = 0;
   while (streamer.running && conn.connected) {
     const t0 = performance.now();
-    const rgba = drawToFrame(ctx, videoEl, videoEl.videoWidth, videoEl.videoHeight);
-    const frame = encodeFrame(rgba);
+    const { rgba, w, h } = drawToFit(work, wctx, videoEl,
+      videoEl.videoWidth, videoEl.videoHeight);
+    const frame = encodeFrame(rgba, w, h);
+    previewFrame(frame);
     await streamer.pushFrame(frame);
     n++;
     const ms = performance.now() - t0;

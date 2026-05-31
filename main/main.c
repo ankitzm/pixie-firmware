@@ -10,14 +10,7 @@
 
 #include "utils.h"
 
-//#include "panel-connect.h"
 #include "panel-menu.h"
-//#include "panel-null.h"
-#include "panel-space.h"
-//#include "panel-test.h"
-//#include "panel-tx.h"
-//#include "./panel-keyboard.h"
-//#include "./panel-game.h"
 
 
 // This is populated with a signature after signing
