@@ -228,8 +228,18 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     os.chdir(HERE)
     srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
-    print(f"Pixie server on http://localhost:{PORT}")
-    print(f"Serving {HERE} (Pillow only -- no ffmpeg; video decodes in browser)")
+    url = f"http://localhost:{PORT}"
+    print("")
+    print("  Firefly Pixie media server  (Pillow only, no ffmpeg)")
+    print(f"  Open:  {url}   in Chrome or Edge")
+    print("")
+    print("  Then in the page:")
+    print("    1. Connect to the Pixie:")
+    print("         USB  - wired, uploads in seconds (desktop Chrome/Edge)")
+    print("         BLE  - wireless, phone or desktop (pair with 123456)")
+    print("    2. On the Pixie: press down to Stream, then OK")
+    print("    3. Drop a photo / GIF / video, then Upload & play")
+    print("")
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

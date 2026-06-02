@@ -3,78 +3,204 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Firefly Pixie — Push GIF / Video</title>
+<title>Firefly Pixie — Push photo / GIF / video</title>
 <style>
-  :root { color-scheme: dark; }
+  :root {
+    color-scheme: dark;
+    --bg: #14101c;
+    --surface: #1c1630;
+    --surface-2: #251c3a;
+    --line: #352b52;
+    --ink: #efecf6;
+    --muted: #b3a9cc;          /* >=4.5:1 on surfaces */
+    --faint: #8a7fab;
+    --accent: #8b5cf6;
+    --accent-press: #7c3aed;
+    --ok-bg: #14361f; --ok-ink: #84e6a3;
+    --bad-bg: #45131a; --bad-ink: #ff9aa6;
+    --warn-bg: #3a3016; --warn-ink: #f2cf73;
+    --z-toast: 50;
+  }
+  * { box-sizing: border-box; }
   body {
-    font-family: system-ui, sans-serif; margin: 0; padding: 24px;
-    background: #14101c; color: #e8e4f0; line-height: 1.5;
+    font-family: system-ui, -apple-system, sans-serif;
+    margin: 0; padding: 32px 20px; background: var(--bg); color: var(--ink);
+    line-height: 1.5; max-width: 720px; margin-inline: auto;
+    -webkit-font-smoothing: antialiased;
   }
-  h1 { font-size: 20px; margin: 0 0 4px; }
-  .sub { color: #9a90b8; font-size: 13px; margin-bottom: 20px; }
-  button {
-    background: #6b46c1; color: #fff; border: 0; border-radius: 8px;
-    padding: 10px 16px; font-size: 14px; cursor: pointer;
+  h1 { font-size: 22px; font-weight: 650; margin: 0 0 2px; letter-spacing: -0.01em; }
+  .sub { color: var(--muted); font-size: 13.5px; margin: 0 0 28px; }
+  .sub b { color: var(--ink); font-weight: 600; }
+
+  /* ordered workflow steps */
+  .step { margin: 0 0 22px; }
+  .step-head { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; }
+  .step-n {
+    flex: none; width: 22px; height: 22px; border-radius: 999px;
+    background: var(--surface-2); color: var(--muted); border: 1px solid var(--line);
+    font-size: 12px; font-weight: 600; display: grid; place-items: center;
+    font-variant-numeric: tabular-nums;
   }
-  button:disabled { background: #3a3450; color: #777; cursor: default; }
-  button.secondary { background: #2a2440; }
-  .row { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; margin: 12px 0; }
+  .step.done .step-n { background: var(--ok-bg); color: var(--ok-ink); border-color: transparent; }
+  .step h2 { font-size: 15px; font-weight: 600; margin: 0; }
+  .step-head .pill { margin-left: auto; }
+
+  /* connection options */
+  .options { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  @media (max-width: 460px) { .options { grid-template-columns: 1fr; } }
+  .opt {
+    display: flex; flex-direction: column; gap: 3px; text-align: left;
+    background: var(--surface); border: 1px solid var(--line); border-radius: 12px;
+    padding: 14px 16px; cursor: pointer; color: var(--ink);
+    transition: border-color .15s ease, background .15s ease, transform .12s cubic-bezier(.2,.7,.3,1);
+  }
+  .opt:hover { border-color: var(--accent); background: var(--surface-2); }
+  .opt:active { transform: translateY(1px); }
+  .opt:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .opt-title { font-size: 15px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
+  .opt-sub { font-size: 12.5px; color: var(--muted); }
+  .tag {
+    font-size: 10.5px; font-weight: 600; letter-spacing: .02em; text-transform: uppercase;
+    color: var(--accent); background: #2a1f48; border-radius: 999px; padding: 2px 7px;
+  }
+
+  /* buttons */
+  button.btn {
+    background: var(--accent); color: #fff; border: 0; border-radius: 10px;
+    padding: 10px 16px; font-size: 14px; font-weight: 600; cursor: pointer;
+    transition: background .15s ease, transform .12s cubic-bezier(.2,.7,.3,1);
+  }
+  button.btn:hover:not(:disabled) { background: var(--accent-press); }
+  button.btn:active:not(:disabled) { transform: translateY(1px); }
+  button.btn.ghost { background: var(--surface-2); color: var(--ink); border: 1px solid var(--line); }
+  button.btn:disabled { background: var(--surface); color: var(--faint); cursor: default; border: 1px solid var(--line); }
+  button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+  .row { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+
+  /* drop zone */
   #drop {
-    border: 2px dashed #4a3f6b; border-radius: 12px; padding: 28px;
-    text-align: center; color: #9a90b8; margin: 16px 0; transition: .15s;
+    border: 1.5px dashed var(--line); border-radius: 12px; padding: 26px 20px;
+    text-align: center; color: var(--muted); cursor: pointer;
+    transition: border-color .15s ease, background .15s ease, color .15s ease;
   }
-  #drop.over { border-color: #8b5cf6; color: #cbb8ff; background: #1c1630; }
-  canvas { border-radius: 8px; background: #000; image-rendering: pixelated; }
-  .stat { font-variant-numeric: tabular-nums; color: #9a90b8; font-size: 13px; }
+  #drop:hover { border-color: var(--accent); color: var(--ink); }
+  #drop.over { border-color: var(--accent); color: var(--ink); background: var(--surface); }
+  #drop b { color: var(--ink); font-weight: 600; }
+
+  /* player */
+  .player { display: flex; gap: 18px; align-items: flex-start; flex-wrap: wrap; }
+  canvas {
+    border-radius: 10px; background: #000; image-rendering: pixelated;
+    width: 240px; height: 240px; border: 1px solid var(--line); flex: none;
+  }
+  .player-side { flex: 1; min-width: 220px; display: flex; flex-direction: column; gap: 12px; }
+  label.field { display: flex; flex-direction: column; gap: 5px; font-size: 12.5px; color: var(--muted); }
+  select {
+    background: var(--surface); color: var(--ink); border: 1px solid var(--line);
+    border-radius: 8px; padding: 8px 10px; font-size: 13px; cursor: pointer;
+  }
+  select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .stat { font-variant-numeric: tabular-nums; color: var(--muted); font-size: 13px; margin: 0; }
+  #meta { color: var(--ink); }
+
+  /* status pill */
+  .pill {
+    padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 600;
+    background: var(--surface-2); color: var(--muted); border: 1px solid var(--line);
+    white-space: nowrap;
+  }
+  .pill.ok { background: var(--ok-bg); color: var(--ok-ink); border-color: transparent; }
+  .pill.bad { background: var(--bad-bg); color: var(--bad-ink); border-color: transparent; }
+  .pill.busy { background: var(--warn-bg); color: var(--warn-ink); border-color: transparent; }
+  .pill.busy::before {
+    content: ""; display: inline-block; width: 6px; height: 6px; border-radius: 999px;
+    background: currentColor; margin-right: 6px; vertical-align: middle;
+    animation: pulse 1s ease-in-out infinite;
+  }
+  @keyframes pulse { 0%,100% { opacity: .35; } 50% { opacity: 1; } }
+
   #log {
-    margin-top: 16px; padding: 10px; background: #0d0a16; border-radius: 8px;
-    font-family: ui-monospace, monospace; font-size: 12px; color: #7a708f;
-    height: 120px; overflow: auto; white-space: pre-wrap;
+    margin-top: 8px; padding: 10px 12px; background: #0d0a16;
+    border: 1px solid var(--line); border-radius: 10px;
+    font-family: ui-monospace, SFMono-Regular, monospace; font-size: 11.5px;
+    color: var(--faint); height: 110px; overflow: auto; white-space: pre-wrap;
   }
-  .pill { padding: 2px 8px; border-radius: 999px; font-size: 12px; background: #2a2440; }
-  .pill.ok { background: #1f4d2e; color: #8ef0a8; }
-  .pill.bad { background: #4d1f25; color: #f08e9a; }
+  .hint { font-size: 12.5px; color: var(--muted); margin: 8px 0 0; }
+  .hint b { color: var(--ink); font-weight: 600; }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before { transition: none !important; animation: none !important; }
+  }
 </style>
 </head>
 <body>
-  <h1>Firefly Pixie — Push GIF / Video over BLE</h1>
-  <div class="sub">Chrome / Edge only (Web Bluetooth). On pairing, enter passkey <b>123456</b>.</div>
+  <h1>Firefly Pixie</h1>
+  <p class="sub">Push a photo, GIF, or video to the 240×240 screen. Chrome / Edge only.</p>
 
-  <div class="row">
-    <button id="connect">Connect to Pixie</button>
-    <span id="status" class="pill">disconnected</span>
-    <span id="caps" class="stat"></span>
-  </div>
+  <!-- 1 — connect (USB or Bluetooth) -->
+  <section class="step" id="stepConnect">
+    <div class="step-head">
+      <span class="step-n">1</span>
+      <h2>Connect to your Pixie</h2>
+      <span id="status" class="pill">Not connected</span>
+    </div>
+    <div class="options">
+      <button id="connectUsb" class="opt">
+        <span class="opt-title">USB <span class="tag">fastest</span></span>
+        <span class="opt-sub">Wired · uploads in seconds · Chrome/Edge on desktop</span>
+      </button>
+      <button id="connectBle" class="opt">
+        <span class="opt-title">Bluetooth</span>
+        <span class="opt-sub">Wireless · phone or desktop · pair with 123456</span>
+      </button>
+    </div>
+    <p id="caps" class="stat" hidden></p>
+    <p class="hint">Then on the Pixie: press <b>down</b> to <b>Stream</b> and press <b>OK</b>.</p>
+  </section>
 
-  <div id="drop">Drop a <b>GIF</b> or <b>video</b> here, or click to choose
-    <input id="file" type="file" accept="image/gif,video/*" hidden>
-  </div>
+  <!-- 2 — choose media -->
+  <section class="step" id="stepMedia">
+    <div class="step-head">
+      <span class="step-n">2</span>
+      <h2>Choose a photo, GIF, or video</h2>
+    </div>
+    <div id="drop">Drop a file here, or <b>click to choose</b>
+      <input id="file" type="file" accept="image/*,video/*" hidden>
+    </div>
+  </section>
 
-  <div class="row">
-    <canvas id="preview" width="240" height="240"></canvas>
-    <div>
-      <div class="row">
-        <button id="play" disabled>Upload &amp; play</button>
-        <button id="stop" class="secondary" disabled>Abort</button>
-      </div>
-      <div class="row">
-        <label class="stat">Max frames:
+  <!-- 3 — upload + play -->
+  <section class="step" id="stepPlay">
+    <div class="step-head">
+      <span class="step-n">3</span>
+      <h2>Upload &amp; play</h2>
+    </div>
+    <div class="player">
+      <canvas id="preview" width="240" height="240"></canvas>
+      <div class="player-side">
+        <div class="row">
+          <button id="play" class="btn" disabled>Upload &amp; play</button>
+          <button id="stop" class="btn ghost" disabled>Abort</button>
+        </div>
+        <label class="field" for="res">Max frames (more = longer clip, slower upload)
           <select id="res">
             <option value="60">60 — fast upload</option>
             <option value="120" selected>120 — balanced</option>
-            <option value="143">143 — max length/smooth</option>
+            <option value="143">143 — longest / smoothest</option>
           </select>
         </label>
+        <p class="stat" id="meta">No media loaded.</p>
+        <p class="stat" id="fps"></p>
       </div>
-      <div class="stat" id="meta">No media loaded.</div>
-      <div class="stat" id="fps"></div>
     </div>
-  </div>
+  </section>
 
   <div id="log"></div>
 
 <script type="module">
 import { FspConnection } from './ble.js';
+import { SerialConnection } from './serial.js';
 import { Uploader, parsePxc } from './stream.js';
 
 const DISP = 240;
@@ -83,8 +209,7 @@ const $ = (id) => document.getElementById(id);
 const logEl = $('log');
 function log(msg) { logEl.textContent += msg + '\n'; logEl.scrollTop = logEl.scrollHeight; }
 
-const conn = new FspConnection();
-conn.onLog = (t) => log('[dev] ' + t.trim());
+let conn = null;      // FspConnection (BLE) or SerialConnection (USB)
 let up = null;
 
 const canvas = $('preview');
@@ -98,24 +223,31 @@ function setStatus(text, cls) {
   s.className = 'pill' + (cls ? ' ' + cls : '');
 }
 
-// ---- connect -------------------------------------------------------------
+// ---- connect (BLE or USB; identical flow after connecting) ---------------
 
-$('connect').onclick = async () => {
+const LABEL = { usb: 'USB', ble: 'Bluetooth' };
+
+async function doConnect(kind) {
   try {
-    setStatus('connecting…');
+    if (conn && conn.connected) { try { await conn.disconnect(); } catch (_) {} }
+    setStatus(`Connecting over ${LABEL[kind]}…`, 'busy');
+    conn = (kind === 'usb') ? new SerialConnection() : new FspConnection();
+    conn.onLog = (t) => log('[dev] ' + t.trim());
+
     const name = await conn.connect();
-    setStatus('connected: ' + name, 'ok');
-    log('Connected to ' + name + '. Open the Stream panel on the Pixie.');
+    log(`Connected (${LABEL[kind]}) to ${name}.`);
     up = new Uploader(conn);
-    await new Promise((r) => setTimeout(r, 600));   // let MTU settle
+
+    // BLE needs a beat for MTU/discovery; USB is immediate.
+    if (kind !== 'usb') { await new Promise((r) => setTimeout(r, 600)); }
 
     let caps = null;
     for (let attempt = 0; attempt < 30 && conn.connected; attempt++) {
       try { caps = await up.queryCaps(); break; }
       catch (err) {
         if (err.code === 2) {
-          if (attempt === 0) log('Waiting… open the Stream panel (DOWN, then OK).');
-          setStatus('waiting for Stream panel…');
+          if (attempt === 0) log('Waiting — open the Stream panel on the Pixie (down, then OK).');
+          setStatus('Open Stream on the Pixie…', 'busy');
           await new Promise((r) => setTimeout(r, 700));
           continue;
         }
@@ -123,20 +255,35 @@ $('connect').onclick = async () => {
       }
     }
     if (!caps) {
-      setStatus(conn.connected ? 'not on Stream panel' : 'disconnected', 'bad');
+      setStatus(conn.connected ? 'Not on Stream panel' : 'Disconnected', 'bad');
       return;
     }
-    setStatus(caps.ready ? 'ready' : 'device not ready', caps.ready ? 'ok' : 'bad');
-    log('Device ready: ' + JSON.stringify(caps));
+    if (!caps.ready) {
+      setStatus('Device not ready', 'bad');
+      log('Device reports not ready: ' + JSON.stringify(caps));
+      return;
+    }
+    markStep('stepConnect', true);
+    setStatus(`Connected · ${LABEL[kind]}`, 'ok');
+    const cap = $('caps');
+    cap.hidden = false;
+    cap.textContent = (kind === 'usb')
+      ? 'Connected over USB — uploads take seconds.'
+      : 'Connected over Bluetooth — large clips take a minute or two to upload.';
     updatePlayEnabled();
   } catch (err) {
-    log('connect error: ' + err.message);
-    setStatus('disconnected', 'bad');
+    log('Connect error: ' + err.message);
+    setStatus('Disconnected', 'bad');
   }
-};
+}
+
+$('connectBle').onclick = () => doConnect('ble');
+$('connectUsb').onclick = () => doConnect('usb');
+
+function markStep(id, done) { $(id).classList.toggle('done', done); }
 
 function updatePlayEnabled() {
-  const ready = conn.connected && up && up.caps && up.caps.ready;
+  const ready = conn && conn.connected && up && up.caps && up.caps.ready;
   $('play').disabled = !(ready && pkg && pkg.frameCount);
 }
 
@@ -219,12 +366,14 @@ async function loadFile(file) {
     pkg = parsePxc(buf);
     const ms = (performance.now() - t0).toFixed(0);
     previewBlob(pkg.body, 0);
+    markStep('stepMedia', true);
     const mb = (pkg.frameCount * pkg.frameBytes / 1048576).toFixed(2);
     $('meta').textContent =
       `${pkg.frameCount} frame(s) @ ${pkg.fps}fps · ${mb}MB to upload ` +
       `(server ${ms}ms)`;
   } catch (err) {
     pkg = null;
+    markStep('stepMedia', false);
     $('meta').textContent = 'Server error: ' + err.message;
     log('process error: ' + err.message +
       (/ffmpeg/.test(err.message) ? ' — run: brew install ffmpeg' : ''));
@@ -263,15 +412,16 @@ $('play').onclick = async () => {
       const pct = (done * 100 / total) | 0;
       const kbps = done / 1024 / ((performance.now() - t0) / 1000);
       $('fps').textContent = `upload ${pct}% · ${kbps.toFixed(0)} KB/s`;
-      setStatus(`uploading ${pct}%`, 'ok');
+      setStatus(`Uploading ${pct}%`, 'busy');
     });
     const secs = ((performance.now() - t0) / 1000).toFixed(1);
     log(`Upload done in ${secs}s — playing on device.`);
-    setStatus('playing on device', 'ok');
-    $('fps').textContent = `done in ${secs}s · device looping @ ${pkg.fps}fps`;
+    markStep('stepPlay', true);
+    setStatus('Playing on device', 'ok');
+    $('fps').textContent = `Done in ${secs}s · looping at ${pkg.fps} fps on the Pixie`;
   } catch (err) {
     log('upload error: ' + err.message);
-    setStatus('upload failed', 'bad');
+    setStatus('Upload failed', 'bad');
   } finally {
     $('stop').disabled = true;
     updatePlayEnabled();
