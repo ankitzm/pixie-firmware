@@ -2,7 +2,6 @@ idf_component_register(
   SRCS
     "main.c"
     "panel-menu.c"
-    "panel-gallery.c"
     "panel-stream.c"
     "utils.c"
 
@@ -15,4 +14,5 @@ idf_component_register(
     firefly-display
     firefly-ethers
     esp_partition
+    esp_rom
 )

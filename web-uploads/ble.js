@@ -57,10 +57,8 @@ export class FspConnection {
 
     this.device.addEventListener('gattserverdisconnected', () => {
       this.content = null;
-      if (this._pending) {
-        this._pending.reject(new Error('disconnected'));
-        this._pending = null;
-      }
+      const p = this._settle();
+      if (p) { p.reject(new Error('disconnected')); }
     });
 
     const server = await this.device.gatt.connect();
@@ -121,6 +119,13 @@ export class FspConnection {
     // wait for the message body. Surface non-OK errors if no message follows.
   }
 
+  _settle() {                       // take the pending request, clearing its timer
+    const p = this._pending;
+    this._pending = null;
+    if (p && p.timer) { clearTimeout(p.timer); }
+    return p;
+  }
+
   _maybeComplete() {
     if (!this._rx || this._rx.offset < this._rx.length) { return; }
 
@@ -133,13 +138,12 @@ export class FspConnection {
     try {
       reply = decode(cbor);
     } catch (err) {
-      if (this._pending) { this._pending.reject(err); this._pending = null; }
+      const p = this._settle(); if (p) { p.reject(err); }
       return;
     }
 
-    if (this._pending) {
-      const p = this._pending;
-      this._pending = null;
+    const p = this._settle();
+    if (p) {
       if (reply && reply.error) {
         const e = new Error(reply.error.message || 'device error');
         e.code = reply.error.code;
@@ -152,7 +156,7 @@ export class FspConnection {
 
   // Send a single FSP RPC and await the device's reply. One message in
   // flight at a time (the device enforces this; so do we).
-  async call(method, params) {
+  async call(method, params, timeoutMs = 20000) {
     if (!this.content) { throw new Error('not connected'); }
     if (this._pending) { throw new Error('a request is already in flight'); }
 
@@ -169,6 +173,13 @@ export class FspConnection {
     const replyPromise = new Promise((resolve, reject) => {
       this._pending = { resolve, reject, id };
     });
+    this._pending.timer = setTimeout(() => {
+      const p = this._settle();
+      if (p) {
+        this._rx = null;
+        p.reject(new Error(`timed out after ${timeoutMs / 1000}s waiting for '${method}' reply`));
+      }
+    }, timeoutMs);
 
     // Chunk and write. First chunk = START with total length; rest = CONTINUE
     // with running offset. offset counts bytes of `message` already sent.

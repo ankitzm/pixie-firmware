@@ -2,9 +2,11 @@
 # https://docs.espressif.com/projects/esp-idf/en/latest/esp32/api-guides/partition-tables.html
 # Name,   Type, SubType, Offset,  Size, Flags
 
+# factory shrunk to 2MB (app is ~0.87MB after dropping baked demo videos);
+# the reclaimed space goes to media -> ~12.9MB of clip storage.
 attest,    data,   nvs,      0x009000,   0x007000
-factory,   app,    factory,  0x010000,   0x700000,
-media,     data,   0x40,     0x710000,   0x7f0000,
+factory,   app,    factory,  0x010000,   0x200000,
+media,     data,   0x40,     0x210000,   0xcf0000,
 nvs,       data,   nvs,      0xf00000,   0x100000,
 
 #attest,     data, nvs,     0x9000,  0x3000, readonly

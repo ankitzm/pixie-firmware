@@ -14,6 +14,7 @@ import { encode, decode } from './cbor.js';
 
 const CMD_START_MESSAGE    = 0x06;
 const CMD_CONTINUE_MESSAGE = 0x07;
+const CMD_LOG              = 0x08;   // device log line (framed by the firmware)
 const MAX_CHUNK_PAYLOAD     = 506;   // packet = 3 header + 506 = 509 <= 512
 
 async function sha256(bytes) {
@@ -65,7 +66,8 @@ export class SerialConnection {
         if (value && value.length) { this._onBytes(value); }
       }
     } catch (err) {
-      if (this._pending) { this._pending.reject(new Error('serial read: ' + err.message)); this._pending = null; }
+      const p = this._settle();
+      if (p) { p.reject(new Error('serial read: ' + err.message)); }
     } finally {
       this._open = false;
     }
@@ -111,8 +113,20 @@ export class SerialConnection {
       this._rx.buf.set(payload, offset);
       this._rx.offset = offset + payload.length;
       this._maybeComplete();
+    } else if (cmd === CMD_LOG) {
+      // Device log line forwarded from the firmware (FFX_LOG over USB).
+      if (this.onLog) {
+        try { this.onLog(new TextDecoder().decode(data.subarray(1))); } catch (_) {}
+      }
     }
-    // bare command bytes (e.g. CMD_RESET) are ignored
+    // other bare command bytes (e.g. CMD_RESET) are ignored
+  }
+
+  _settle() {                       // take the pending request, clearing its timer
+    const p = this._pending;
+    this._pending = null;
+    if (p && p.timer) { clearTimeout(p.timer); }
+    return p;
   }
 
   _maybeComplete() {
@@ -121,11 +135,11 @@ export class SerialConnection {
     let reply;
     try { reply = decode(full.subarray(32)); }   // skip 32-byte hash
     catch (err) {
-      if (this._pending) { this._pending.reject(err); this._pending = null; }
+      const p = this._settle(); if (p) { p.reject(err); }
       return;
     }
-    if (this._pending) {
-      const p = this._pending; this._pending = null;
+    const p = this._settle();
+    if (p) {
       if (reply && reply.error) {
         const e = new Error(reply.error.message || 'device error');
         e.code = reply.error.code; p.reject(e);
@@ -144,7 +158,8 @@ export class SerialConnection {
   }
 
   // Same as FspConnection.call: one message in flight, await the reply.
-  async call(method, params) {
+  // `timeoutMs` rejects a stalled call with a clear error instead of hanging.
+  async call(method, params, timeoutMs = 20000) {
     if (!this._open) { throw new Error('not connected'); }
     if (this._pending) { throw new Error('a request is already in flight'); }
 
@@ -160,6 +175,13 @@ export class SerialConnection {
     const replyPromise = new Promise((resolve, reject) => {
       this._pending = { resolve, reject };
     });
+    this._pending.timer = setTimeout(() => {
+      const p = this._settle();
+      if (p) {
+        this._rx = null;   // drop any partial reassembly
+        p.reject(new Error(`timed out after ${timeoutMs / 1000}s waiting for '${method}' reply`));
+      }
+    }, timeoutMs);
 
     let offset = 0;
     while (offset < message.length) {

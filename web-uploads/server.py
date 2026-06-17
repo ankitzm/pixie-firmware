@@ -2,14 +2,15 @@
 """
 Firefly Pixie media preprocessing server.
 
-Does the heavy lifting off-device: resize/letterbox to 240x240 + adaptive
-quantize to the device's native pal8 format -> pack the whole clip into one
-binary the browser uploads to device flash.
+Does ALL the heavy lifting off-device so the Pixie only inflates-and-blits:
+resize/letterbox to 240x240, lift contrast/saturation for the panel, quantize
+every frame against ONE shared 256-color palette, then DEFLATE each frame and
+pack the clip into a PXD2 package (see pxd.py) the browser uploads to flash.
 
 - Images & GIFs: decoded fully here with Pillow.
 - Video: the BROWSER decodes frames with its built-in codecs (no ffmpeg) and
-  POSTs raw RGB frames to ?mode=frames; we only quantize them. This keeps the
-  server portable -- Pillow is the only dependency, no machine-specific ffmpeg.
+  POSTs raw RGB to ?mode=frames; we quantize + compress. Keeps the server
+  portable -- Pillow is the only hard dependency, no machine-specific ffmpeg.
 
 Run with a python3 that has Pillow (macOS system python3 already does):
     /usr/bin/python3 web-uploads/server.py
@@ -19,9 +20,9 @@ then open http://localhost:8000   (PIXIE_PORT=NNNN to change port)
 import io
 import os
 import json
-import struct
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, parse_qs
 
 try:
     from PIL import Image, ImageSequence
@@ -29,122 +30,79 @@ except ImportError:
     sys.exit("Pillow not found. Run with a python3 that has Pillow, e.g.\n"
              "  /usr/bin/python3 web-uploads/server.py")
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import pxd  # the device-native PXD2 codec (global palette + per-frame DEFLATE)
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 PORT = int(os.environ.get("PIXIE_PORT", "8000"))
 
-# Device screen is 240x240. We pre-render FULL 240x240 letterboxed frames so
-# the device does zero scaling -- it just stores them in flash and blits them.
-DISP = 240
-FRAME_BYTES = 6 + 512 + DISP * DISP   # tag,w,h + palette[256] + pixels = 58118
-
-# Device media partition is ~7.9MB / 58118 = 143 full frames. That's the cap.
-MAX_FRAMES = 143
-
-# Background for letterbox bars (dark slate, matches the device).
-BG = (0x10, 0x18, 0x20)
+DISP = pxd.DISP                     # 240
+# Frames are variable-size now (DEFLATE), so the cap is a BYTE budget, not a
+# frame count. Default to a value safely under the device media partition; the
+# browser passes the real partBytes (from clipCaps) as ?budget=.
+DEFAULT_BUDGET = 7 * 1024 * 1024
+MAX_FRAMES = 1000                  # sanity cap (RAM directory ~4KB on device)
 
 
-# ---- pal8 conversion -------------------------------------------------------
+# ---- decoders: produce a list of source RGB frames + fps --------------------
 
-def letterbox_240(rgb_img):
-    """Scale an RGB image to fit inside 240x240 preserving aspect, centered on
-    the background color. Returns a 240x240 RGB image."""
-    w, h = rgb_img.width, rgb_img.height
-    scale = min(DISP / w, DISP / h)
-    nw, nh = max(1, round(w * scale)), max(1, round(h * scale))
-    scaled = rgb_img.resize((nw, nh), Image.LANCZOS)
-    canvas = Image.new("RGB", (DISP, DISP), BG)
-    canvas.paste(scaled, ((DISP - nw) // 2, (DISP - nh) // 2))
-    return canvas
-
-
-def frame_blob_from_240(canvas):
-    """A 240x240 RGB image -> a complete 58118-byte device pal8 blob:
-    [tag u16, w=240, h=240, palette[256] u16 LE, pixels[240*240] u8].
-    The device blits this directly -- no scaling on-device."""
-    pal_img = canvas.quantize(colors=256, method=Image.MEDIANCUT, dither=Image.NONE)
-    indices = pal_img.tobytes()  # 240*240 bytes
-
-    pal = pal_img.getpalette() or []
-    pal = pal[: 256 * 3] + [0] * (256 * 3 - len(pal))
-
-    out = bytearray(FRAME_BYTES)
-    struct.pack_into("<HHH", out, 0, 0x0138, DISP, DISP)  # tag, w, h
-    for i in range(256):
-        r, g, b = pal[i * 3], pal[i * 3 + 1], pal[i * 3 + 2]
-        c = ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3)
-        struct.pack_into("<H", out, 6 + i * 2, c)
-    out[6 + 512: 6 + 512 + len(indices)] = indices
-    return bytes(out)
-
-
-def frame_blob(rgb_img):
-    """Any RGB image -> letterboxed 240x240 device pal8 blob."""
-    return frame_blob_from_240(letterbox_240(rgb_img))
-
-
-# ---- decoders --------------------------------------------------------------
-
-def decode_image_or_gif(data, _longest):
-    """Return a list of 58118-byte frame blobs + fps."""
+def frames_from_image_or_gif(data):
     img = Image.open(io.BytesIO(data))
-    frames = []
-    fps = 10
-
+    frames, fps = [], 10
     if getattr(img, "is_animated", False):
         durations = []
-        for frame in ImageSequence.Iterator(img):
-            frames.append(frame_blob(frame.convert("RGB")))
-            durations.append(frame.info.get("duration", 100) or 100)
+        for fr in ImageSequence.Iterator(img):
+            frames.append(fr.convert("RGB"))
+            durations.append(fr.info.get("duration", 100) or 100)
             if len(frames) >= MAX_FRAMES:
                 break
         avg_ms = sum(durations) / len(durations) if durations else 100
         fps = max(1, min(30, round(1000 / avg_ms)))
     else:
-        frames.append(frame_blob(img.convert("RGB")))
-
+        frames.append(img.convert("RGB"))
     return frames, fps
 
 
-def quantize_rgb_frames(body, count, w, h):
-    """Quantize pre-decoded RGB frames (sent by the browser for video) into
-    device frame blobs. The browser decodes video with its built-in codecs
-    (no ffmpeg) and draws each frame letterboxed onto a w x h RGB canvas;
-    here we just quantize. `body` = count * w*h*3 bytes."""
+def frames_from_raw_rgb(body, count, w, h):
+    """Video: browser already decoded + letterboxed each frame to w x h RGB."""
     stride = w * h * 3
     if len(body) < count * stride:
         raise RuntimeError("frame payload too short")
-    frames = []
-    for i in range(count):
-        img = Image.frombytes("RGB", (w, h), body[i * stride:(i + 1) * stride])
-        if (w, h) != (DISP, DISP):
-            img = letterbox_240(img)
-        frames.append(frame_blob_from_240(img))
-        if len(frames) >= MAX_FRAMES:
-            break
-    return frames
+    out = []
+    for i in range(min(count, MAX_FRAMES)):
+        out.append(Image.frombytes("RGB", (w, h), body[i * stride:(i + 1) * stride]))
+    return out
 
 
-# ---- binary package --------------------------------------------------------
+# ---- pack to PXD2, fitting a byte budget ------------------------------------
 
-def pack(frames, fps):
-    """Pack into the .pxc package the browser uploads to device flash.
-
-    Header:  magic 'PXC1' | frameCount u16 | fps u16 | frameBytes u32
-    Body:    frameCount * frameBytes  (each = a complete 240x240 pal8 blob)
-    All little-endian. The body is exactly what gets written to flash; the
-    device reads frame i at offset i*frameBytes.
-    """
-    buf = io.BytesIO()
-    buf.write(b"PXC1")
-    buf.write(struct.pack("<HHI", len(frames), fps, FRAME_BYTES))
-    for blob in frames:
-        assert len(blob) == FRAME_BYTES
-        buf.write(blob)
-    return buf.getvalue()
+def decimate(frames, fps, keep):
+    """Evenly drop to `keep` frames; scale fps so wall-clock duration holds."""
+    n = len(frames)
+    if keep >= n:
+        return frames, fps
+    picked = [frames[(i * n) // keep] for i in range(keep)]
+    return picked, max(1, min(30, round(fps * keep / n)))
 
 
-# ---- HTTP ------------------------------------------------------------------
+def build_package(frames, fps, cap_frames, budget):
+    """Encode to PXD2, shrinking the frame count until it fits `budget`."""
+    if cap_frames and len(frames) > cap_frames:
+        frames, fps = decimate(frames, fps, cap_frames)
+
+    pkg, _, _ = pxd.encode_rgb_clip(frames, fps)
+    # If it overflows the device partition, drop frames and re-encode. A few
+    # iterations converge; re-encode rebuilds the (cheap) palette each time.
+    while len(pkg) > budget and len(frames) > 8:
+        keep = max(8, int(len(frames) * budget / len(pkg) * 0.95))
+        if keep >= len(frames):
+            keep = len(frames) - 1
+        frames, fps = decimate(frames, fps, keep)
+        pkg, _, _ = pxd.encode_rgb_clip(frames, fps)
+    return pkg, len(frames), fps
+
+
+# ---- HTTP -------------------------------------------------------------------
 
 class Handler(BaseHTTPRequestHandler):
     def _send(self, code, body=b"", ctype="application/octet-stream"):
@@ -162,11 +120,9 @@ class Handler(BaseHTTPRequestHandler):
             path = "/index.html"
         if path == "/caps":
             return self._send(200, json.dumps({
-                "maxFrames": MAX_FRAMES, "frameBytes": FRAME_BYTES,
-                "disp": DISP,
+                "disp": DISP, "format": "PXD2", "maxFrames": MAX_FRAMES,
             }).encode(), "application/json")
 
-        # Serve static files from this directory (the webapp).
         safe = os.path.normpath(path).lstrip("/")
         full = os.path.join(HERE, safe)
         if not full.startswith(HERE) or not os.path.isfile(full):
@@ -186,39 +142,31 @@ class Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", "0"))
         data = self.rfile.read(length)
 
-        from urllib.parse import urlparse, parse_qs
         q = parse_qs(urlparse(self.path).query)
         mode = q.get("mode", ["file"])[0]
-        cap = max(1, min(MAX_FRAMES, int(q.get("max", [MAX_FRAMES])[0])))
-        name = q.get("name", ["upload"])[0].lower()
+        name = q.get("name", ["upload"])[0]
+        budget = max(1 << 16, int(q.get("budget", [str(DEFAULT_BUDGET)])[0]))
+        # "max" stays as an optional upper bound on frame count (quality/length).
+        cap = int(q.get("max", ["0"])[0]) or MAX_FRAMES
+        cap = max(1, min(MAX_FRAMES, cap))
 
         try:
             if mode == "frames":
-                # Video: the browser already decoded frames (with its built-in
-                # codecs -- no ffmpeg) and sent raw RGB. We just quantize. The
-                # browser sends count, fps, w, h and spaces frames across the
-                # clip so fps = count/duration (correct-speed playback).
                 count = int(q.get("count", ["0"])[0])
                 fps = max(1, min(30, int(q.get("fps", ["10"])[0])))
                 w = int(q.get("w", [str(DISP)])[0])
                 h = int(q.get("h", [str(DISP)])[0])
-                frames = quantize_rgb_frames(data, count, w, h)
+                frames = frames_from_raw_rgb(data, count, w, h)
             else:
-                frames, fps = decode_image_or_gif(data, 0)
+                frames, fps = frames_from_image_or_gif(data)
+
+            pkg, nframes, fps = build_package(frames, fps, cap, budget)
         except Exception as e:  # noqa: BLE001
-            msg = json.dumps({"error": str(e)}).encode()
-            return self._send(400, msg, "application/json")
+            return self._send(400, json.dumps({"error": str(e)}).encode(),
+                              "application/json")
 
-        # Cap frame count (evenly decimate); lower fps proportionally so the
-        # loop keeps the same wall-clock duration.
-        if len(frames) > cap:
-            n = len(frames)
-            frames = [frames[(i * n) // cap] for i in range(cap)]
-            fps = max(1, min(30, round(fps * cap / n)))
-
-        pkg = pack(frames, fps)
-        print(f"[process] {name} ({mode}): {len(frames)} frame(s) @ {fps}fps, "
-              f"{len(pkg)/1048576:.2f}MB")
+        print(f"[process] {name} ({mode}): {nframes} frame(s) @ {fps}fps, "
+              f"{len(pkg)/1048576:.2f}MB  (budget {budget/1048576:.1f}MB)")
         return self._send(200, pkg)
 
     def log_message(self, *args):

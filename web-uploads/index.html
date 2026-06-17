@@ -183,11 +183,11 @@
           <button id="play" class="btn" disabled>Upload &amp; play</button>
           <button id="stop" class="btn ghost" disabled>Abort</button>
         </div>
-        <label class="field" for="res">Max frames (more = longer clip, slower upload)
+        <label class="field" for="res">Clip length (more frames = longer &amp; smoother, larger upload)
           <select id="res">
-            <option value="60">60 — fast upload</option>
-            <option value="120" selected>120 — balanced</option>
-            <option value="143">143 — longest / smoothest</option>
+            <option value="120">120 — short, fastest upload</option>
+            <option value="300" selected>300 — balanced</option>
+            <option value="600">600 — long / smoothest</option>
           </select>
         </label>
         <p class="stat" id="meta">No media loaded.</p>
@@ -201,10 +201,10 @@
 <script type="module">
 import { FspConnection } from './ble.js';
 import { SerialConnection } from './serial.js';
-import { Uploader, parsePxc } from './stream.js';
+import { Uploader, parsePxd, decodePxdFrame } from './stream.js';
 
 const DISP = 240;
-const FRAME_BYTES = 6 + 512 + DISP * DISP;  // 58118
+const FALLBACK_BUDGET = 7 * 1024 * 1024;   // used until the device reports partBytes
 const $ = (id) => document.getElementById(id);
 const logEl = $('log');
 function log(msg) { logEl.textContent += msg + '\n'; logEl.scrollTop = logEl.scrollHeight; }
@@ -344,17 +344,20 @@ async function loadFile(file) {
   updatePlayEnabled();
   try {
     const t0 = performance.now();
+    // Fit the package to the device's media partition (byte budget).
+    const budget = (up && up.caps && up.caps.partBytes) || FALLBACK_BUDGET;
     let resp;
     if (file.type.startsWith('video/')) {
-      // Browser decodes video frames, server only quantizes (no ffmpeg).
+      // Browser decodes video frames, server quantizes + compresses (no ffmpeg).
       const { body, count, fps } = await extractVideoFrames(file, max);
       resp = await fetch(
         `/process?mode=frames&count=${count}&fps=${fps}&w=${DISP}&h=${DISP}` +
-        `&name=${encodeURIComponent(file.name)}`,
+        `&max=${max}&budget=${budget}&name=${encodeURIComponent(file.name)}`,
         { method: 'POST', body, headers: { 'Content-Type': 'application/octet-stream' } });
     } else {
       // Images + GIFs: server decodes fully with Pillow.
-      resp = await fetch(`/process?max=${max}&name=${encodeURIComponent(file.name)}`,
+      resp = await fetch(
+        `/process?max=${max}&budget=${budget}&name=${encodeURIComponent(file.name)}`,
         { method: 'POST', body: file });
     }
     if (!resp.ok) {
@@ -363,11 +366,11 @@ async function loadFile(file) {
       throw new Error(msg);
     }
     const buf = await resp.arrayBuffer();
-    pkg = parsePxc(buf);
+    pkg = parsePxd(buf);
     const ms = (performance.now() - t0).toFixed(0);
-    previewBlob(pkg.body, 0);
+    try { ctx.putImageData(await decodePxdFrame(pkg, 0, DISP), 0, 0); } catch (_) {}
     markStep('stepMedia', true);
-    const mb = (pkg.frameCount * pkg.frameBytes / 1048576).toFixed(2);
+    const mb = (pkg.bytes / 1048576).toFixed(2);
     $('meta').textContent =
       `${pkg.frameCount} frame(s) @ ${pkg.fps}fps · ${mb}MB to upload ` +
       `(server ${ms}ms)`;
@@ -381,46 +384,40 @@ async function loadFile(file) {
   updatePlayEnabled();
 }
 
-// Render a full 240x240 pal8 frame blob (at body[frameIdx*FRAME_BYTES]) into
-// the preview canvas. Blob layout: tag,w,h,palette[256],pixels.
-function previewBlob(body, frameIdx) {
-  const base = frameIdx * FRAME_BYTES;
-  const pal = body.subarray(base + 6, base + 6 + 512);
-  const px = body.subarray(base + 518, base + 518 + DISP * DISP);
-  const img = ctx.createImageData(DISP, DISP);
-  for (let i = 0; i < DISP * DISP; i++) {
-    const idx = px[i];
-    const c = (pal[idx * 2 + 1] << 8) | pal[idx * 2];
-    const r = (c >> 11) & 0x1f, g = (c >> 5) & 0x3f, b = c & 0x1f;
-    img.data[i * 4] = (r << 3) | (r >> 2);
-    img.data[i * 4 + 1] = (g << 2) | (g >> 4);
-    img.data[i * 4 + 2] = (b << 3) | (b >> 2);
-    img.data[i * 4 + 3] = 255;
-  }
-  ctx.putImageData(img, 0, 0);
-}
-
 // ---- upload + play -------------------------------------------------------
 
 $('play').onclick = async () => {
   if (!up || !pkg) return;
   $('play').disabled = true; $('stop').disabled = false;
   const t0 = performance.now();
+  let lastLogPct = -1;
   try {
-    log(`Uploading ${pkg.frameCount} frames…`);
-    await up.upload(pkg, (done, total) => {
+    log(`── Upload start: ${pkg.frameCount} frames · ${(pkg.bytes / 1048576).toFixed(2)}MB ──`);
+    await up.upload(pkg, (done, total, chunkIdx) => {
       const pct = (done * 100 / total) | 0;
-      const kbps = done / 1024 / ((performance.now() - t0) / 1000);
-      $('fps').textContent = `upload ${pct}% · ${kbps.toFixed(0)} KB/s`;
+      const elapsed = (performance.now() - t0) / 1000;
+      const kbps = done / 1024 / elapsed;
+      const eta = kbps > 0 ? ((total - done) / 1024 / kbps) : 0;
+      $('fps').textContent = `upload ${pct}% · ${kbps.toFixed(0)} KB/s · ETA ${eta.toFixed(0)}s`;
       setStatus(`Uploading ${pct}%`, 'busy');
-    });
+      // Log every 10% (and the first chunk) so the log shows real progress.
+      if (pct >= lastLogPct + 10 || (chunkIdx === 1)) {
+        lastLogPct = pct - (pct % 10);
+        log(`  ${pct}% · chunk ${chunkIdx} · ${kbps.toFixed(0)} KB/s · ETA ${eta.toFixed(0)}s`);
+      }
+    }, (m) => log('  ' + m));   // per-phase diagnostics from the uploader
     const secs = ((performance.now() - t0) / 1000).toFixed(1);
-    log(`Upload done in ${secs}s — playing on device.`);
+    log(`✓ Upload done in ${secs}s — looping on the Pixie.`);
     markStep('stepPlay', true);
     setStatus('Playing on device', 'ok');
-    $('fps').textContent = `Done in ${secs}s · looping at ${pkg.fps} fps on the Pixie`;
+    $('fps').textContent = `Done in ${secs}s · ${pkg.frameCount}f @ ${pkg.fps} fps on the Pixie`;
   } catch (err) {
-    log('upload error: ' + err.message);
+    const code = (err.code != null) ? ` [device code ${err.code}]` : '';
+    log(`✗ Upload failed: ${err.message}${code}`);
+    if (/timed out/.test(err.message)) {
+      log('  (hint: which method timed out tells you the stuck phase — ' +
+          'clipBegin=erase, clipChunk=flash write, clipPlay=inflate)');
+    }
     setStatus('Upload failed', 'bad');
   } finally {
     $('stop').disabled = true;
