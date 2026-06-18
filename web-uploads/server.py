@@ -123,6 +123,29 @@ class Handler(BaseHTTPRequestHandler):
                 "disp": DISP, "format": "PXD2", "maxFrames": MAX_FRAMES,
             }).encode(), "application/json")
 
+        if path == "/ports":
+            import fsp_serial
+            return self._send(200, json.dumps(
+                {"ports": fsp_serial.list_serial_ports()}).encode(),
+                "application/json")
+
+        if path == "/usbcheck":
+            # Open the serial port and query clipCaps, so the page can confirm the
+            # Pixie is on the Stream panel before uploading. Server owns the port.
+            import fsp_serial
+            port = parse_qs(urlparse(self.path).query).get("port", [""])[0]
+            try:
+                conn = fsp_serial.SerialFsp(port)
+                try:
+                    caps = conn.call("clipCaps", {})
+                finally:
+                    conn.close()
+                return self._send(200, json.dumps({"ok": True, "caps": caps})
+                                  .encode(), "application/json")
+            except Exception as e:  # noqa: BLE001
+                return self._send(200, json.dumps({"ok": False, "error": str(e)})
+                                  .encode(), "application/json")
+
         safe = os.path.normpath(path).lstrip("/")
         full = os.path.join(HERE, safe)
         if not full.startswith(HERE) or not os.path.isfile(full):
@@ -136,7 +159,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, f.read(), ctype)
 
     def do_POST(self):
-        if self.path.split("?", 1)[0] != "/process":
+        path = self.path.split("?", 1)[0]
+        if path == "/upload":
+            return self._handle_upload()
+        if path != "/process":
             return self._send(404, b"not found", "text/plain")
 
         length = int(self.headers.get("Content-Length", "0"))
@@ -168,6 +194,43 @@ class Handler(BaseHTTPRequestHandler):
         print(f"[process] {name} ({mode}): {nframes} frame(s) @ {fps}fps, "
               f"{len(pkg)/1048576:.2f}MB  (budget {budget/1048576:.1f}MB)")
         return self._send(200, pkg)
+
+    def _handle_upload(self):
+        """POST the .pxd body; we push it to the device over serial (~50x faster
+        than the browser's Web Serial) and STREAM progress back as text lines:
+        'P done total', then 'DONE secs' or 'ERR msg'."""
+        import fsp_serial
+        q = parse_qs(urlparse(self.path).query)
+        port = q.get("port", [""])[0]
+        frames = int(q.get("frames", ["0"])[0])
+        fps = max(1, min(30, int(q.get("fps", ["10"])[0])))
+        length = int(self.headers.get("Content-Length", "0"))
+        pxd = self.rfile.read(length)
+
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.end_headers()
+
+        def emit(line):
+            try:
+                self.wfile.write((line + "\n").encode()); self.wfile.flush()
+            except Exception:
+                pass
+
+        import time as _t
+        t0 = _t.time()
+        try:
+            fsp_serial.upload_pxd(port, pxd, frames, fps,
+                                  progress=lambda d, tot: emit(f"P {d} {tot}"))
+            secs = _t.time() - t0
+            kbps = (len(pxd) / 1024) / secs if secs else 0
+            print(f"[upload] {len(pxd)/1048576:.2f}MB in {secs:.1f}s "
+                  f"({kbps:.0f} KB/s) over {port}")
+            emit(f"DONE {secs:.1f} {kbps:.0f}")
+        except Exception as e:  # noqa: BLE001
+            emit(f"ERR {e}")
 
     def log_message(self, *args):
         pass  # quiet

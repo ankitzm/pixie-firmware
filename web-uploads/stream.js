@@ -12,8 +12,8 @@
 //   clipChunk {off, data:<=chunk>}     -> write to flash@off; {ok, off}
 //   clipPlay  {}                       -> parse header + start loop; {ok, frames}
 
-const CHUNK = 8192;   // bytes per clipChunk (4-byte aligned; proven size, well
-                      // within the device's static 16KB FSP reassembly buffer)
+const CHUNK = 15360;  // bytes per clipChunk -- near the 16KB FSP message cap, to
+                      // minimise per-chunk round-trips (erase is decoupled now)
 
 export class Uploader {
   constructor(conn) {
@@ -67,7 +67,8 @@ export class Uploader {
     }
 
     say(`all ${nChunks} chunks written → clipPlay`);
-    await this.conn.call('clipPlay', {});
+    // clipPlay may also wipe leftover old-clip flash, so allow extra time.
+    await this.conn.call('clipPlay', {}, 60000);
     say(`clipPlay ok → looping on device`);
     return begin;
   }

@@ -1,21 +1,14 @@
-
 #include <stdio.h>
 #include <string.h>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
-#include "firefly-demos.h"
 #include "firefly-hollows.h"
 
 #include "utils.h"
 
-#include "panel-menu.h"
-
-
-// This is populated with a signature after signing
-//__attribute__((used)) const char code_signature[] =
-//  "<FFX-SIGNATURE>xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx</FFX-SIGNATURE>";
+#include "panel-stream.h"
 
 
 // This is added from the CMakeLists.txt
@@ -25,32 +18,13 @@
 
 
 void app_main() {
-    vTaskSetApplicationTaskTag( NULL, (void*)NULL);
+    vTaskSetApplicationTaskTag(NULL, (void*)NULL);
 
     FFX_LOG("GIT Commit: %s\n", GIT_COMMIT);
 
-    ffx_init(ffx_demo_backgroundPixies, NULL);
-    //ffx_init(NULL, NULL);
-    //ffx_demo_pushPanelTest(NULL);
-    //pushPanelSpace();
-    pushPanelMenu();
+    // Black background, then boot straight into the stream panel (the only one).
+    ffx_init(NULL, NULL);
+    pushPanelStream();
 
-    while (1) {
-        /*
-        printf("[main] ticks=%ld high-water: main=%d io=%d, ble=%d app=%d, freq=%ld\n",
-            ticks(),
-            uxTaskGetStackHighWaterMark(NULL),
-            uxTaskGetStackHighWaterMark(taskIoHandle),
-            uxTaskGetStackHighWaterMark(taskBleHandle),
-            uxTaskGetStackHighWaterMark(taskAppHandle),
-            portTICK_PERIOD_MS);
-        */
-        printf("HERE\n");
-        delay(60000);
-    }
+    while (1) { delay(60000); }
 }
-
-
-
-
-

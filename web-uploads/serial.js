@@ -140,6 +140,10 @@ export class SerialConnection {
     }
     const p = this._settle();
     if (p) {
+      if (this.onLog && this._sentAt) {
+        const replyMs = Math.round(performance.now() - this._sentAt);
+        this.onLog(`[t] write ${this._writeMs}ms  reply ${replyMs}ms`);
+      }
       if (reply && reply.error) {
         const e = new Error(reply.error.message || 'device error');
         e.code = reply.error.code; p.reject(e);
@@ -183,23 +187,35 @@ export class SerialConnection {
       }
     }, timeoutMs);
 
-    let offset = 0;
+    // Build the ENTIRE framed byte stream ([lenHi][lenLo][packet])* and send it
+    // in ONE writer.write(). Awaiting ~30 tiny writes per 15KB chunk is what made
+    // the upload ~5KB/s -- Web Serial has high per-write latency. The device
+    // deframes the byte stream identically no matter how it's split into writes.
+    const nPkts = Math.ceil(message.length / MAX_CHUNK_PAYLOAD);
+    const wire = new Uint8Array(message.length + nPkts * 5);  // 5 = len(2)+hdr(3)
+    let w = 0, offset = 0;
     while (offset < message.length) {
       const take = Math.min(message.length - offset, MAX_CHUNK_PAYLOAD);
-      const packet = new Uint8Array(3 + take);
+      const plen = 3 + take;
+      wire[w++] = (plen >> 8) & 0xff;     // frame length
+      wire[w++] = plen & 0xff;
       if (offset === 0) {
-        packet[0] = CMD_START_MESSAGE;
-        packet[1] = (message.length >> 8) & 0xff;
-        packet[2] = message.length & 0xff;
+        wire[w++] = CMD_START_MESSAGE;
+        wire[w++] = (message.length >> 8) & 0xff;
+        wire[w++] = message.length & 0xff;
       } else {
-        packet[0] = CMD_CONTINUE_MESSAGE;
-        packet[1] = (offset >> 8) & 0xff;
-        packet[2] = offset & 0xff;
+        wire[w++] = CMD_CONTINUE_MESSAGE;
+        wire[w++] = (offset >> 8) & 0xff;
+        wire[w++] = offset & 0xff;
       }
-      packet.set(message.subarray(offset, offset + take), 3);
-      await this._writePacket(packet);
+      wire.set(message.subarray(offset, offset + take), w);
+      w += take;
       offset += take;
     }
+    const tw = performance.now();
+    await this.writer.write(wire.subarray(0, w));
+    this._writeMs = Math.round(performance.now() - tw);   // time to push bytes out
+    this._sentAt = performance.now();                     // for reply-latency split
 
     return replyPromise;
   }

@@ -230,14 +230,14 @@ const LABEL = { usb: 'USB', ble: 'Bluetooth' };
 async function doConnect(kind) {
   try {
     if (conn && conn.connected) { try { await conn.disconnect(); } catch (_) {} }
+    conn = null; up = null;
     setStatus(`Connecting over ${LABEL[kind]}…`, 'busy');
+
     conn = (kind === 'usb') ? new SerialConnection() : new FspConnection();
     conn.onLog = (t) => log('[dev] ' + t.trim());
-
     const name = await conn.connect();
     log(`Connected (${LABEL[kind]}) to ${name}.`);
     up = new Uploader(conn);
-
     // BLE needs a beat for MTU/discovery; USB is immediate.
     if (kind !== 'usb') { await new Promise((r) => setTimeout(r, 600)); }
 
@@ -268,8 +268,8 @@ async function doConnect(kind) {
     const cap = $('caps');
     cap.hidden = false;
     cap.textContent = (kind === 'usb')
-      ? 'Connected over USB — uploads take seconds.'
-      : 'Connected over Bluetooth — large clips take a minute or two to upload.';
+      ? 'Connected over USB — fast uploads.'
+      : 'Connected over Bluetooth — large clips take a minute or two.';
     updatePlayEnabled();
   } catch (err) {
     log('Connect error: ' + err.message);
@@ -387,25 +387,25 @@ async function loadFile(file) {
 // ---- upload + play -------------------------------------------------------
 
 $('play').onclick = async () => {
-  if (!up || !pkg) return;
+  if (!pkg || !up) return;
   $('play').disabled = true; $('stop').disabled = false;
   const t0 = performance.now();
   let lastLogPct = -1;
+  const onProg = (done, total) => {
+    const pct = (done * 100 / total) | 0;
+    const elapsed = (performance.now() - t0) / 1000;
+    const kbps = done / 1024 / elapsed;
+    const eta = kbps > 0 ? ((total - done) / 1024 / kbps) : 0;
+    $('fps').textContent = `upload ${pct}% · ${kbps.toFixed(0)} KB/s · ETA ${eta.toFixed(0)}s`;
+    setStatus(`Uploading ${pct}%`, 'busy');
+    if (pct >= lastLogPct + 10) {
+      lastLogPct = pct - (pct % 10);
+      log(`  ${pct}% · ${kbps.toFixed(0)} KB/s · ETA ${eta.toFixed(0)}s`);
+    }
+  };
   try {
     log(`── Upload start: ${pkg.frameCount} frames · ${(pkg.bytes / 1048576).toFixed(2)}MB ──`);
-    await up.upload(pkg, (done, total, chunkIdx) => {
-      const pct = (done * 100 / total) | 0;
-      const elapsed = (performance.now() - t0) / 1000;
-      const kbps = done / 1024 / elapsed;
-      const eta = kbps > 0 ? ((total - done) / 1024 / kbps) : 0;
-      $('fps').textContent = `upload ${pct}% · ${kbps.toFixed(0)} KB/s · ETA ${eta.toFixed(0)}s`;
-      setStatus(`Uploading ${pct}%`, 'busy');
-      // Log every 10% (and the first chunk) so the log shows real progress.
-      if (pct >= lastLogPct + 10 || (chunkIdx === 1)) {
-        lastLogPct = pct - (pct % 10);
-        log(`  ${pct}% · chunk ${chunkIdx} · ${kbps.toFixed(0)} KB/s · ETA ${eta.toFixed(0)}s`);
-      }
-    }, (m) => log('  ' + m));   // per-phase diagnostics from the uploader
+    await up.upload(pkg, (d, t) => onProg(d, t), (m) => log('  ' + m));
     const secs = ((performance.now() - t0) / 1000).toFixed(1);
     log(`✓ Upload done in ${secs}s — looping on the Pixie.`);
     markStep('stepPlay', true);
@@ -414,10 +414,6 @@ $('play').onclick = async () => {
   } catch (err) {
     const code = (err.code != null) ? ` [device code ${err.code}]` : '';
     log(`✗ Upload failed: ${err.message}${code}`);
-    if (/timed out/.test(err.message)) {
-      log('  (hint: which method timed out tells you the stuck phase — ' +
-          'clipBegin=erase, clipChunk=flash write, clipPlay=inflate)');
-    }
     setStatus('Upload failed', 'bad');
   } finally {
     $('stop').disabled = true;

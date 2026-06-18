@@ -1,7 +1,6 @@
 idf_component_register(
   SRCS
     "main.c"
-    "panel-menu.c"
     "panel-stream.c"
     "utils.c"
 
